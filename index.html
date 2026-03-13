@@ -576,7 +576,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;heigh
 <div class="overlay" id="meal-overlay">
   <div class="modal">
     <div class="modal-hdl"></div>
-    <div class="modal-title">Log a Meal</div>
+    <div class="modal-title" id="meal-modal-hdr">Log a Meal</div>
     <div class="fgroup"><label class="flabel">Meal</label>
       <div class="pills"><div class="pill on" onclick="setPill(this,'mtime')">Breakfast</div><div class="pill" onclick="setPill(this,'mtime')">Lunch</div><div class="pill" onclick="setPill(this,'mtime')">Dinner</div><div class="pill" onclick="setPill(this,'mtime')">Snack</div></div>
     </div>
@@ -595,31 +595,113 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;heigh
 <div class="toast" id="toast"></div>
 
 <script>
-// ═══════════════ STATE ═══════════════
+// ═══════════════ STATE & STORAGE ═════════════════════
 const DAYS=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
 const MONTHS=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 
-let state={
-  phase:1,
-  workouts:[],     // {date,type,label,duration,effort,backPain,nerve,load,segments:[],exercises:[],notes}
-  checkins:{},     // date→{back,sleep,energy,stiff,stress}
-  nutrition:{},    // date→{meals:[],foods:[],units:0}
-  todayBack:null,
-  weights:[],  // [{date, lbs}]
+// New unified structure — all date-keyed data lives in dailyLogs
+// Non-daily: phase, weights
+let state = {
+  phase: 1,
+  weights: [],   // [{date, lbs}]
+  dailyLogs: {}, // "YYYY-MM-DD": { recovery:{}, meals:[], workouts:[], foods:[], units:0 }
 };
 
-async function loadState(){
-  try{
-    var s=localStorage.getItem('bm-v4');
-    if(s)state=Object.assign({},state,JSON.parse(s));
-  }catch(e){}
+// ── Local date (never UTC) ────────────────────────────
+function localDateStr(d) {
+  const dt = d || new Date();
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth()+1).padStart(2,'0');
+  const day = String(dt.getDate()).padStart(2,'0');
+  return `${y}-${m}-${day}`;
 }
-async function saveState(){
-  try{ localStorage.setItem('bm-v4',JSON.stringify(state)); }catch(e){}
+function todayStr() { return localDateStr(); }
+
+// ── Day accessor — always returns a live object ───────
+function getDay(dateStr) {
+  if (!state.dailyLogs[dateStr]) {
+    state.dailyLogs[dateStr] = { recovery: null, meals: [], workouts: [], foods: [], units: 0 };
+  }
+  return state.dailyLogs[dateStr];
 }
-function todayStr(){return new Date().toISOString().split('T')[0];}
-function todayCI(){const d=todayStr();if(!state.checkins[d])state.checkins[d]={back:null,sleep:0,energy:0,stiff:0,stress:0};return state.checkins[d];}
-function todayNut(){const d=todayStr();if(!state.nutrition)state.nutrition={};if(!state.nutrition[d])state.nutrition[d]={meals:[],foods:[],units:0};return state.nutrition[d];}
+function today() { return getDay(todayStr()); }
+
+// ── Legacy migration ──────────────────────────────────
+function migrateOldData(old) {
+  // Migrate checkins → recovery
+  if (old.checkins) {
+    Object.entries(old.checkins).forEach(([d, ci]) => {
+      const day = getDay(d);
+      if (!day.recovery) day.recovery = ci;
+    });
+  }
+  // Migrate workouts → dailyLogs[date].workouts
+  if (old.workouts && Array.isArray(old.workouts)) {
+    old.workouts.forEach(w => {
+      // Prefer stored date; fall back to deriving from timestamp; last resort: skip (don't default to today)
+      let d = w.date;
+      if (!d && w.timestamp) {
+        const ts = new Date(w.timestamp);
+        if (!isNaN(ts)) d = localDateStr(ts);
+      }
+      if (!d) return; // skip workouts with no usable date
+      const day = getDay(d);
+      if (!day.workouts.find(x => x.id && x.id === w.id)) {
+        day.workouts.push({ id: w.id || uid(), ...w, date: d });
+      }
+    });
+  }
+  // Migrate nutrition → dailyLogs[date].meals / foods / units
+  if (old.nutrition) {
+    Object.entries(old.nutrition).forEach(([d, nut]) => {
+      const day = getDay(d);
+      if (nut.meals && nut.meals.length && !day.meals.length) {
+        day.meals = nut.meals.map(m => ({ id: m.id || uid(), ...m }));
+      }
+      if (nut.foods && nut.foods.length && !day.foods.length) day.foods = nut.foods;
+      if (nut.units && !day.units) day.units = nut.units;
+    });
+  }
+  // Migrate weights
+  if (old.weights && Array.isArray(old.weights)) state.weights = old.weights;
+  if (old.phase) state.phase = old.phase;
+}
+
+function uid() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2,6);
+}
+
+async function loadState() {
+  try {
+    const raw = localStorage.getItem('bm-v4');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      // Detect old format (has workouts array at top level)
+      if (parsed.workouts || parsed.checkins || parsed.nutrition) {
+        migrateOldData(parsed);
+        // Also pick up phase / weights if present
+        if (parsed.phase) state.phase = parsed.phase;
+        if (parsed.weights) state.weights = parsed.weights;
+        saveState(); // persist migrated data
+      } else {
+        // New format
+        state = Object.assign({}, state, parsed);
+      }
+    }
+  } catch(e) { console.warn('loadState error', e); }
+}
+
+function saveState() {
+  try { localStorage.setItem('bm-v4', JSON.stringify(state)); } catch(e) {}
+}
+
+// ── Convenience accessors ─────────────────────────────
+function todayCI() {
+  const t = today();
+  if (!t.recovery) t.recovery = { back: null, sleep: 0, energy: 0, stiff: 0, stress: 0 };
+  return t.recovery;
+}
+function todayNut() { return today(); } // meals/foods/units live directly on day obj
 
 // ═══════════════ NAVIGATION ══════════
 let curTab='home';
@@ -627,6 +709,8 @@ function showTab(t){
   curTab=t;
   document.querySelectorAll('.screen').forEach(s=>s.classList.add('hidden'));
   document.getElementById('screen-'+t).classList.remove('hidden');
+  document.querySelectorAll('.nb').forEach(b=>b.classList.remove('on'));
+  document.querySelectorAll(`.nb[onclick*="'${t}'"]`).forEach(b=>b.classList.add('on'));
   if(t==='home')renderHome();
   if(t==='nutrition')renderNutrition();
   if(t==='log')resetLog();
@@ -634,207 +718,200 @@ function showTab(t){
   if(t==='progress')renderProgress();
   if(t==='weight')renderWeight();
 }
+
 function showScreen(id){
   document.querySelectorAll('.screen').forEach(s=>s.classList.add('hidden'));
   document.getElementById(id).classList.remove('hidden');
   if(id==='screen-workout')renderWP();
 }
-
-// ═══════════════ TRAINING SCHEDULE ═══
-const SCHED={
-  1:[
-    {type:'strength',label:'Strength A',desc:'Deadlift · Bulgarian split squat · Single leg bridge · Pallof press · Dead bug'},
-    {type:'cardio',label:'Spin + Rehab',desc:'25–35 min Zone 2 spin, then full rehab circuit'},
-    {type:'strength',label:'Upper Body',desc:'Bench · TRX rows · Band pull-aparts · Quadruped hip hike'},
-    {type:'cardio',label:'Spin + PT',desc:'30–40 min Zone 2 spin, then full PT program'},
-    {type:'strength',label:'Strength B',desc:'Kickstand RDL · KB sumo deadlift · Wall clamshell · Farmer carry'},
-    {type:'rehab',label:'Active Recovery',desc:'45 min walk · Hip flexor · Thoracic mobility · Nerve glide'},
-    {type:'rehab',label:'Rest + Walk',desc:'20–30 min easy walk, mobility if feeling good'},
-  ],
-  2:[
-    {type:'bjj',label:'BJJ Drilling',desc:'Drilling only — no live rolling yet'},
-    {type:'strength',label:'Strength A',desc:'Deadlift progressing · Split squat · Loaded bridge · Pallof press'},
-    {type:'bjj',label:'BJJ Drilling',desc:'Drilling only. Post-class: piriformis + nerve glide'},
-    {type:'cardio',label:'Cardio + Upper',desc:'Spin 30–40 min then bench, TRX rows, face pulls'},
-    {type:'strength',label:'Strength B / MT',desc:'MT class OR kickstand RDL, cable rotation, loaded carries'},
-    {type:'cardio',label:'Long Cardio',desc:'60 min Zone 2 — spin, hike, or long walk with light pack'},
-    {type:'rehab',label:'Active Recovery',desc:'Full rehab circuit + walk + hip/thoracic mobility'},
-  ],
-  3:[
-    {type:'bjj',label:'BJJ Full',desc:'Drilling + positional sparring + 2–3 live rounds'},
-    {type:'strength',label:'Heavy Strength A',desc:'Heavy deadlift · RDL · Split squat · Loaded carries'},
-    {type:'muaythai',label:'MT + BJJ',desc:'MT class: bag work, light sparring. Evening BJJ optional.'},
-    {type:'cardio',label:'Climb Prep',desc:'Hike with 30–40 lb pack 60–90 min, OR 60 min spin'},
-    {type:'bjj',label:'MMA Day',desc:'MMA class or strength B: deadlift variation, rotational power'},
-    {type:'cardio',label:'Long Hike',desc:'3–5 hr hike with 30–40 lb pack. Mt. Adams specific prep.'},
-    {type:'rehab',label:'Recovery',desc:'Full rehab circuit, sauna if available, mobility'},
-  ]
-};
-
-const ICONS={bjj:'🥋',muaythai:'🥊',mma:'🤼',strength:'🏋️',cardio:'🚴',rehab:'🧘',travel:'✈️',skiing:'⛷️',mtbike:'🚵',hike:'🏔️',roadbike:'🚲',run:'🏃',other:'⚡'};
-const LABELS={bjj:'BJJ',muaythai:'Muay Thai',mma:'MMA',strength:'Strength',cardio:'Spin/Cardio',rehab:'Rehab',travel:'Travel',skiing:'Skiing',mtbike:'Mountain Bike',hike:'Hike/Climb',roadbike:'Road Bike',run:'Run',other:'Activity'};
+function backToLog(){showTab('log');}
 
 // ═══════════════ HOME ════════════════
 function renderHome(){
   const now=new Date();
-  document.getElementById('home-date').textContent=DAYS[now.getDay()]+', '+MONTHS[now.getMonth()]+' '+now.getDate();
   document.getElementById('home-phase').textContent=state.phase;
-  const plan=SCHED[state.phase][now.getDay()];
-  document.getElementById('today-type-lbl').textContent=(LABELS[plan.type]||plan.type).toUpperCase();
-  document.getElementById('today-name').textContent=plan.label;
-  document.getElementById('today-desc').textContent=plan.desc;
-  renderWeekStrip();
+
+  // Populate home-date
+  const dateEl=document.getElementById('home-date');
+  if(dateEl)dateEl.textContent=DAYS[now.getDay()]+' '+MONTHS[now.getMonth()]+' '+now.getDate();
+
   renderReadiness();
   renderFlareBanner();
+  renderHomeCheckin();
   renderLoadSpikeBanner();
-  loadHomeAI();
+  renderTodayCard();
+  renderWeekStrip();
+
+  // AI coach - reload on every home visit
+  const aiEl=document.getElementById('home-ai-text');
+  if(aiEl){
+    aiEl.innerHTML='<div class="dots"><div class="dot"></div><div class="dot"></div><div class="dot"></div></div>';
+    getAIMsg('coach').then(msg=>{ if(aiEl)aiEl.textContent=msg; });
+  }
 }
 
 function renderWeekStrip(){
+  const el=document.getElementById('week-strip');
+  if(!el)return;
   const now=new Date();
-  const ws=new Date(now);ws.setDate(now.getDate()-now.getDay());
-  const strip=document.getElementById('week-strip');strip.innerHTML='';
+  const dow=now.getDay(); // 0=Sun
+  el.innerHTML='';
   for(let i=0;i<7;i++){
-    const d=new Date(ws);d.setDate(ws.getDate()+i);
-    const ds=d.toISOString().split('T')[0];
-    const done=state.workouts.some(w=>w.date===ds);
-    const isToday=i===now.getDay();
+    const d=new Date(now);
+    d.setDate(d.getDate()-dow+i);
+    const ds=localDateStr(d);
+    const dayLog=state.dailyLogs[ds];
+    const hasWorkout=dayLog&&dayLog.workouts&&dayLog.workouts.length>0;
+    const isToday=ds===todayStr();
     const div=document.createElement('div');
-    div.className='wday'+(done?' done':'')+(isToday?' today':'');
-    div.innerHTML=`<div class="wday-n">${DAYS[i][0]}</div><div class="wday-d"></div>`;
-    strip.appendChild(div);
+    div.style.cssText='flex:1;display:flex;flex-direction:column;align-items:center;gap:3px;';
+    const dot=document.createElement('div');
+    dot.style.cssText='width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;'
+      +(isToday?'background:var(--accent);color:#000;'
+        :hasWorkout?'background:var(--s4);color:var(--green);'
+        :'background:var(--s2);color:var(--t3);');
+    dot.textContent=hasWorkout?'✓':DAYS[i].slice(0,1);
+    const lbl=document.createElement('div');
+    lbl.style.cssText='font-size:9px;color:'+(isToday?'var(--accent)':'var(--t3)')+';text-transform:uppercase;';
+    lbl.textContent=DAYS[i].slice(0,1);
+    div.appendChild(dot);div.appendChild(lbl);
+    el.appendChild(div);
   }
 }
 
-// ─── CHECK-IN ────────────────────────
-function setBack(val){
-  const ci=todayCI();ci.back=val;state.todayBack=val;
-  document.querySelectorAll('#back-chips .chip').forEach(c=>c.classList.toggle('on',parseInt(c.dataset.back)===val));
-  saveState();renderReadiness();renderFlareBanner();
-}
-
-function cycleMetric(m){
-  const ci=todayCI();
-  ci[m]=(ci[m]||0)<5?(ci[m]||0)+1:1;
-  const el=document.getElementById('v-'+m);
-  if(el)el.textContent=ci[m];
-  saveState();renderReadiness();
-}
-
-// ─── READINESS SCORE ─────────────────
-function calcReadiness(){
-  const ci=todayCI();
-  if(ci.back===null&&!ci.sleep&&!ci.energy)return null;
-  let score=75;
-  const back=ci.back??2;
-  score+=([15,10,0,-10,-25][back]||0);
-  if(ci.sleep)score+=(ci.sleep-3)*5;
-  if(ci.energy)score+=(ci.energy-3)*5;
-  if(ci.stiff)score+=(3-ci.stiff)*4;
-  if(ci.stress)score+=(3-ci.stress)*3;
-  // Yesterday's load
-  const yd=new Date();yd.setDate(yd.getDate()-1);
-  const ydStr=yd.toISOString().split('T')[0];
-  const ydW=state.workouts.find(w=>w.date===ydStr);
-  if(ydW&&ydW.load>300)score-=Math.round((ydW.load-300)/30);
-  // Recent nerve
-  const r7=state.workouts.filter(w=>{const d=(new Date()-new Date(w.date))/864e5;return d<7;});
-  if(r7.some(w=>w.nerve==='Past knee/foot'))score-=15;
-  return Math.max(0,Math.min(100,Math.round(score)));
-}
-
-function renderReadiness(){
-  const ci=todayCI();
-  // Update metric displays
-  ['sleep','energy','stiff','stress'].forEach(m=>{
-    const el=document.getElementById('v-'+m);
-    if(el)el.textContent=ci[m]||'—';
-  });
-  // Restore back chip
-  if(ci.back!==null){
-    document.querySelectorAll('#back-chips .chip').forEach(c=>c.classList.toggle('on',parseInt(c.dataset.back)===ci.back));
+function renderTodayCard(){
+  const nameEl=document.getElementById('today-name');
+  const descEl=document.getElementById('today-desc');
+  const typeLbl=document.getElementById('today-type-lbl');
+  const todayWorkouts=today().workouts;
+  const done=todayWorkouts.length>0;
+  if(done){
+    const w=todayWorkouts[todayWorkouts.length-1];
+    if(nameEl)nameEl.textContent=ICONS[w.type]+' '+w.label+' — Done';
+    if(descEl)descEl.textContent=w.duration+'min · RPE '+w.effort+' · Load '+w.load;
+    if(typeLbl)typeLbl.textContent='✓ Logged';
+  } else {
+    const plan=SCHED[state.phase][new Date().getDay()];
+    if(nameEl)nameEl.textContent=plan.label;
+    if(descEl)descEl.textContent='Tap Start Workout or Log Custom';
+    if(typeLbl)typeLbl.textContent=plan.type;
   }
-  const score=calcReadiness();
-  const ringEl=document.getElementById('ring-score');
-  const circEl=document.getElementById('ring-circle');
-  const lblEl=document.getElementById('readiness-label');
-  const guidEl=document.getElementById('readiness-guidance');
-  if(score===null){
-    if(ringEl)ringEl.textContent='—';
-    if(lblEl)lblEl.textContent='Check in above';
-    if(guidEl)guidEl.textContent='Tap back status and metrics to get your daily readiness score.';
-    return;
-  }
-  if(ringEl)ringEl.textContent=score;
-  const dash=314;
-  const offset=dash-(dash*(score/100));
-  if(circEl){
-    circEl.style.strokeDashoffset=offset;
-    circEl.style.stroke=score>=85?'var(--accent)':score>=70?'var(--green)':score>=50?'var(--yellow)':'var(--red)';
-  }
-  if(ringEl)ringEl.style.color=score>=85?'var(--accent)':score>=70?'var(--green)':score>=50?'var(--yellow)':'var(--red)';
-  if(score>=85){if(lblEl)lblEl.textContent='Train Hard 💪';if(guidEl)guidEl.textContent='Recovered and primed. Push it today.';}
-  else if(score>=70){if(lblEl)lblEl.textContent='Normal Training';if(guidEl)guidEl.textContent='Solid readiness. Stick to the plan.';}
-  else if(score>=50){if(lblEl)lblEl.textContent='Moderate / Technical';if(guidEl)guidEl.textContent='Consider drilling only or Zone 2 cardio today.';}
-  else{if(lblEl)lblEl.textContent='Recovery Day 🧘';if(guidEl)guidEl.textContent='Rehab circuit or easy walk. Your body is asking for it.';}
-}
-
-function renderFlareBanner(){
-  const ci=todayCI();
-  const el=document.getElementById('flare-banner');if(!el)return;
-  if(ci.back===4){
-    el.innerHTML=`<div class="banner banner-danger">🔥 <strong>Flare day.</strong> Recommended: Rehab circuit, spin at low intensity, or rest. Avoid heavy loading and repeated bending. No BJJ today.</div>`;
-  } else el.innerHTML='';
-}
-
-// ─── LOAD SPIKE ───────────────────────
-function getWeekLoad(offset=0){
-  const now=new Date();
-  const start=new Date(now);start.setDate(now.getDate()-now.getDay()-offset*7);
-  const end=new Date(start);end.setDate(start.getDate()+7);
-  return state.workouts.filter(w=>{const d=new Date(w.date);return d>=start&&d<end;}).reduce((s,w)=>s+(w.load||0),0);
 }
 
 function renderLoadSpikeBanner(){
   const el=document.getElementById('load-spike-banner');if(!el)return;
   const cur=getWeekLoad(0),prev=getWeekLoad(1);
-  if(prev>0&&cur>prev*1.3){
-    el.innerHTML=`<div class="banner banner-warn">⚠️ <strong>Load spike detected.</strong> This week's training load is ${Math.round((cur/prev-1)*100)}% higher than last week. Injury risk may be elevated.</div>`;
-  } else el.innerHTML='';
+  if(prev>0&&cur>prev*1.3){el.style.display='block';el.innerHTML=`⚡ Load spike: this week ${cur} vs last ${prev} — consider backing off`;}
+  else el.style.display='none';
 }
 
-async function loadHomeAI(){
-  const el=document.getElementById('home-ai-text');
-  if(el)el.innerHTML='<div class="dots"><div class="dot"></div><div class="dot"></div><div class="dot"></div></div>';
-  const msg=await getAIMsg('home');
-  if(el)el.textContent=msg;
+function getWeekLoad(weeksAgo){
+  const now=new Date();
+  const start=new Date(now);start.setDate(start.getDate()-now.getDay()-weeksAgo*7);start.setHours(0,0,0,0);
+  const end=new Date(start);end.setDate(end.getDate()+7);
+  // iterate over dailyLogs within range
+  let total=0;
+  Object.entries(state.dailyLogs).forEach(([d,day])=>{
+    const dt=new Date(d+'T12:00:00');
+    if(dt>=start&&dt<end){
+      (day.workouts||[]).forEach(w=>{ total+=(w.load||0); });
+    }
+  });
+  return total;
 }
 
-// ═══════════════ WORKOUT PLANS ════════
+// ─── RECOVERY CHECK-IN ───────────────
+function setBack(val){
+  const ci=todayCI();ci.back=val;
+  document.querySelectorAll('#back-chips .chip').forEach((c,i)=>{c.classList.toggle('on',i===val);});
+  saveState();renderReadiness();renderFlareBanner();
+}
+function cycleMetric(key){
+  // HTML calls cycleMetric('sleep') etc — key is the metric name
+  const ci=todayCI();
+  const max=5;
+  ci[key]=((ci[key]||0)%max)+1;
+  // Update the matching display element: id="v-sleep", "v-energy", "v-stiff", "v-stress"
+  const el=document.getElementById('v-'+key);
+  if(el)el.textContent=ci[key];
+  saveState();renderReadiness();
+}
+function renderHomeCheckin(){
+  const ci=todayCI();
+  document.querySelectorAll('#back-chips .chip').forEach((c,i)=>c.classList.toggle('on',i===ci.back));
+  ['sleep','energy','stiff','stress'].forEach(k=>{
+    const el=document.getElementById('v-'+k);
+    if(el)el.textContent=ci[k]||'—';
+  });
+}
+
+function renderFlareBanner(){
+  const ci=todayCI();
+  const el=document.getElementById('flare-banner');if(!el)return;
+  el.style.display=ci.back===4?'block':'none';
+}
+
+function renderReadiness(){
+  const ci=todayCI();
+  const score=calcReadiness(ci);
+  // ring-circle is the SVG circle; ring-score is the number display
+  const circle=document.getElementById('ring-circle');
+  const scoreEl=document.getElementById('ring-score');
+  const labelEl=document.getElementById('readiness-label');
+  const guidanceEl=document.getElementById('readiness-guidance');
+  const C=2*Math.PI*50; // r=50 from HTML
+  if(circle){
+    circle.style.strokeDasharray=C;
+    circle.style.strokeDashoffset=score===null?C:C-(C*score/100);
+  }
+  if(scoreEl)scoreEl.textContent=score===null?'—':score;
+  if(labelEl)labelEl.textContent=score===null?'Check in below':readinessLabel(score);
+  if(guidanceEl)guidanceEl.textContent=score===null?'':readinessGuidance(score);
+}
+function readinessGuidance(s){
+  if(s>=85)return'Your back and recovery markers look strong today.';
+  if(s>=70)return'Good to train — monitor back response during session.';
+  if(s>=55)return'Keep intensity moderate. Prioritize technique over load.';
+  return'Consider a recovery session or rest today.';
+}
+function circumference(r){return 2*Math.PI*r;}
+function calcReadiness(ci){
+  if(ci.back===null&&!ci.sleep)return null;
+  let s=70;
+  if(ci.back!==null){const bMap=[15,10,0,-10,-25];s+=bMap[ci.back]||0;}
+  if(ci.sleep)s+=(ci.sleep-3)*5;
+  if(ci.energy)s+=(ci.energy-3)*5;
+  if(ci.stiff)s-=(ci.stiff-1)*3;
+  if(ci.stress)s-=(ci.stress-1)*3;
+  const ydStr=localDateStr(new Date(Date.now()-864e5));
+  const ydDay=state.dailyLogs[ydStr];
+  const ydLoad=ydDay?(ydDay.workouts||[]).reduce((t,w)=>t+(w.load||0),0):0;
+  if(ydLoad>400)s-=10;else if(ydLoad>250)s-=5;
+  return Math.max(0,Math.min(100,Math.round(s)));
+}
+function readinessLabel(s){
+  if(s>=85)return'🟢 High readiness — push it today';
+  if(s>=70)return'🟡 Good — train smart';
+  if(s>=55)return'🟠 Moderate — keep intensity moderate';
+  return'🔴 Low — recovery day recommended';
+}
+
+// ═══════════════ TRAINING PLAN DATA ══
+const ICONS={strength:'🏋️',rehab:'🧘',cardio:'🚴',bjj:'🥋',muaythai:'🥊',mma:'🤼',skiing:'⛷️',hike:'🥾',run:'🏃',roadbike:'🚴',mtbike:'🚵',travel:'✈️',upper:'💪',other:'⚡'};
+const LABELS={strength:'Strength',rehab:'Rehab / PT',cardio:'Cardio',bjj:'BJJ',muaythai:'Muay Thai',mma:'MMA',skiing:'Skiing',hike:'Hike',run:'Run',roadbike:'Road Bike',mtbike:'MTB',travel:'Travel WOD',upper:'Upper Body',other:'Activity'};
+
+const SCHED={
+  1:{0:{type:'rehab',label:'Rehab / PT'},1:{type:'strength',label:'Strength A'},2:{type:'cardio',label:'Spin / Cardio'},3:{type:'strength',label:'Strength B'},4:{type:'cardio',label:'Spin / Cardio'},5:{type:'strength',label:'Upper Body'},6:{type:'rehab',label:'Rehab / PT'}},
+  2:{0:{type:'rehab',label:'Rehab / PT'},1:{type:'strength',label:'Strength A'},2:{type:'bjj',label:'BJJ Drilling'},3:{type:'strength',label:'Strength B'},4:{type:'bjj',label:'BJJ Drilling'},5:{type:'strength',label:'Upper Body'},6:{type:'rehab',label:'Rehab / PT'}},
+  3:{0:{type:'rehab',label:'Rehab / PT'},1:{type:'strength',label:'Strength A'},2:{type:'bjj',label:'BJJ'},3:{type:'muaythai',label:'Muay Thai'},4:{type:'strength',label:'Strength B'},5:{type:'mma',label:'MMA'},6:{type:'rehab',label:'Rehab / PT'}},
+};
+
 const WPLANS={
-  strength_a:{title:'Strength A',blocks:[
-    {title:'WARM-UP',exs:[{n:'McKenzie Press-Ups',s:'2×10',note:'Lumbar extension only'},{n:'Sciatic Nerve Glide',s:'2×10 each'},{n:'Hip Circles',s:'30 sec each'}]},
-    {title:'MAIN LIFTS',exs:[{n:'Barbell Deadlift',s:'3×5',note:'50-60% max. Neutral spine, brace hard.'},{n:'Bulgarian Split Squat',s:'3×8 each',note:'Bar at hip — rear foot elevated on bench.'},{n:'Single Leg Hip Bridge',s:'3×10 each'}]},
-    {title:'CORE',exs:[{n:'Pallof Press (band on rack)',s:'3×10 each',note:'Band on Rogue upright, chest height'},{n:'Dead Bug',s:'3×8 each'},{n:'Plank',s:'3×30 sec'}]},
-    {title:'COOL-DOWN',exs:[{n:'Piriformis Release',s:'90 sec each'},{n:'Thoracic Foam Roll',s:'8 reps',note:'T4–T8 only'}]},
-  ]},
-  strength_b:{title:'Strength B',blocks:[
-    {title:'WARM-UP',exs:[{n:'McKenzie Press-Ups',s:'2×10'},{n:'Band Pull-Aparts',s:'2×20'}]},
-    {title:'HINGE & SINGLE LEG',exs:[{n:'Barbell Kickstand RDL',s:'3×8 each',note:'3 sec eccentric'},{n:'KB Deadlift Sumo',s:'3×10',note:'Wider stance = less lumbar demand'},{n:'Wall Clamshell + Band',s:'3×15 each'}]},
-    {title:'ROTATION & STABILITY',exs:[{n:'Band Trunk Rotation (rack)',s:'3×12 each'},{n:'TRX Anti-Rotation Hold',s:'3×20 sec each'},{n:'KB Farmer Carry (single arm)',s:'3×30 sec'}]},
-  ]},
-  upper:{title:'Upper Body',blocks:[
-    {title:'WARM-UP',exs:[{n:'Band Pull-Aparts',s:'3×20'},{n:'TRX Face Pulls',s:'2×15'},{n:'McKenzie Press-Ups',s:'2×10'}]},
-    {title:'PUSH & PULL',exs:[{n:'Barbell Bench Press',s:'3×8',note:'Feet flat — no lumbar arch'},{n:'TRX Row',s:'3×12'},{n:'Band Pull-Aparts',s:'3×20'}]},
-    {title:'STABILITY',exs:[{n:'Quadruped Hip Hike',s:'3×10 each'},{n:'Thoracic Foam Roll',s:'8 reps'}]},
-  ]},
-  rehab:{title:'Rehab Circuit',blocks:[
-    {title:'15 MIN — IN ORDER',exs:[{n:'McKenzie Press-Ups',s:'2×10',note:'Never force past pain'},{n:'Piriformis Release (ball)',s:'90 sec each'},{n:'Sciatic Nerve Glide',s:'2×10 each'},{n:'Supine Piriformis Stretch',s:'60 sec each'},{n:'Thoracic Foam Roll',s:'8 reps'},{n:'Wall Clamshell',s:'2×15 each'},{n:'Quadruped Hip Hike',s:'2×10 each'},{n:'Hip Flexor Stretch',s:'60 sec each'}]},
-  ]},
-  travel:{title:'Travel — Hotel Gym',blocks:[
-    {title:'LOWER BODY',exs:[{n:'DB Romanian Deadlift',s:'3×8'},{n:'Bulgarian Split Squat (DBs)',s:'3×8 each'},{n:'Single Leg Hip Bridge',s:'3×12 each'}]},
-    {title:'UPPER + CORE',exs:[{n:'DB Bench Press',s:'3×10'},{n:'DB Single Arm Row',s:'3×12 each'},{n:'Plank',s:'3×40 sec'},{n:'Dead Bug',s:'3×8 each'}]},
-  ]},
+  strength_a:{blocks:[{title:'Warm-Up',exs:[{n:'McGill Big 3',s:'3×10 each',note:'Bird-dog, curl-up, side plank'},{n:'Hip 90/90',s:'2min each side'},{n:'Deadbug',s:'3×8'}]},{title:'Primary',exs:[{n:'Romanian Deadlift',s:'4×6',note:'Hinge from hips, neutral spine'},{n:'Single-leg Box Step-up',s:'3×8 each'},{n:'Landmine Press',s:'3×10 each'}]},{title:'Accessory',exs:[{n:'Pallof Press',s:'3×12 each'},{n:'Banded Pull-apart',s:'3×20'},{n:'Farmer Carry',s:'3×30m'}]},{title:'Cool-down',exs:[{n:'Pigeon stretch',s:'90sec each'},{n:'Thoracic rotation',s:'2×10 each'}]}]},
+  strength_b:{blocks:[{title:'Warm-Up',exs:[{n:'McGill Big 3',s:'3×10 each'},{n:'Glute bridge',s:'3×15'},{n:'Monster walks',s:'2×20'}]},{title:'Primary',exs:[{n:'Goblet Squat',s:'4×8',note:'Heels elevated if needed'},{n:'Single-leg RDL',s:'3×8 each'},{n:'Bench Press',s:'4×6'}]},{title:'Accessory',exs:[{n:'Cable Row',s:'3×12'},{n:'Side-lying clamshell',s:'3×20 each'},{n:'Copenhagen plank',s:'3×20sec each'}]},{title:'Cool-down',exs:[{n:'Couch stretch',s:'90sec each'},{n:'Child\'s pose',s:'2min'}]}]},
+  upper:{blocks:[{title:'Warm-Up',exs:[{n:'Band pull-apart',s:'3×20'},{n:'Wall slides',s:'2×12'},{n:'Deadbug',s:'2×8'}]},{title:'Push',exs:[{n:'Dumbbell OHP',s:'4×8'},{n:'Push-up variation',s:'3×12'},{n:'Lateral raise',s:'3×15'}]},{title:'Pull',exs:[{n:'Pull-up / Band-assisted',s:'4×6'},{n:'Single-arm row',s:'3×10 each'},{n:'Face pull',s:'3×15'}]},{title:'Core',exs:[{n:'Pallof press',s:'3×12 each'},{n:'Dead bug',s:'3×8'},{n:'Side plank',s:'3×30sec'}]}]},
+  rehab:{blocks:[{title:'Morning Routine',exs:[{n:'McGill Bird-dog',s:'3×10 each side'},{n:'McGill Curl-up',s:'3×10'},{n:'McGill Side Plank',s:'3×20sec each'},{n:'Hip 90/90 mobility',s:'90sec each'},{n:'Cat-cow',s:'2×10'}]},{title:'Activation',exs:[{n:'Clamshell',s:'3×20 each'},{n:'Glute bridge',s:'3×15'},{n:'Deadbug',s:'3×8'}]}]},
+  travel:{blocks:[{title:'Bodyweight Circuit',exs:[{n:'Push-up',s:'4×15'},{n:'Reverse lunge',s:'3×12 each'},{n:'Pike push-up',s:'3×10'},{n:'Glute bridge',s:'3×20'},{n:'Dead bug',s:'3×8 each'}]}]},
 };
 
 let curPlan=null;
@@ -866,7 +943,8 @@ async function renderWP(){
 
 function logTodayWorkout(){
   const dur=45,rpe=6,load=dur*rpe;
-  state.workouts.push({date:todayStr(),type:(curPlan ? curPlan.planType : 'strength'),label:(curPlan ? curPlan.planLabel : 'Workout'),duration:dur,effort:rpe,load,backPain:0,nerve:'None',segments:[],exercises:[],notes:''});
+  const entry={id:uid(),date:todayStr(),type:(curPlan?curPlan.planType:'strength'),label:(curPlan?curPlan.planLabel:'Workout'),duration:dur,effort:rpe,load,backPain:0,nerve:'None',segments:[],exercises:[],notes:''};
+  today().workouts.push(entry);
   checkPhase();saveState();showToast('Logged! 🔥',true);setTimeout(()=>showTab('home'),600);
 }
 
@@ -887,7 +965,6 @@ function selType(t){
     combatSegs=[];renderSegList();
     document.getElementById('combat-icon').textContent=ICONS[t]||'🥋';
     document.getElementById('combat-title').textContent=LABELS[t];
-    // Set segment type pills
     const segtypes={bjj:['Warm-up','Drilling','Positional rounds','Light rolling','Hard rolling'],muaythai:['Warm-up','Technique','Bag work','Pads','Sparring','Conditioning'],mma:['Warm-up','Technique drilling','Situational sparring','Live rounds','Conditioning']};
     const pills=document.getElementById('seg-type-pills');
     pills.innerHTML=(segtypes[t]||[]).map(s=>`<div class="pill" onclick="setPill(this,'segtype')">${s}</div>`).join('');
@@ -896,10 +973,8 @@ function selType(t){
     strExercises=[];renderExList();
     document.getElementById('log-step2-strength').style.display='block';
   } else {
-    // Simple
     const si=document.getElementById('simple-icon');const st=document.getElementById('simple-title');
     if(si)si.textContent=ICONS[t]||'⚡';if(st)st.textContent=LABELS[t]||t;
-    // Extra fields per type
     const ef=document.getElementById('simple-extra-fields');if(ef)ef.innerHTML='';
     const defaults={rehab:20,skiing:240,mtbike:90,hike:180,roadbike:90,run:40};
     const dur=defaults[t]||45;
@@ -915,9 +990,8 @@ function resetLog(){
   document.querySelectorAll('[id^="lt-"]').forEach(c=>c.style.borderColor='');
 }
 
-// ─── COMBAT SEGMENTS ─────────────────
 function addSegment(){
-  const type=(document.querySelector('#seg-type-pills .pill.on') ? document.querySelector('#seg-type-pills .pill.on').textContent : null);
+  const type=(document.querySelector('#seg-type-pills .pill.on')?document.querySelector('#seg-type-pills .pill.on').textContent:null);
   const mins=parseInt(document.getElementById('seg-mins').value)||0;
   const intensity=parseInt(document.getElementById('seg-int').value)||5;
   const notes=document.getElementById('seg-notes').value.trim();
@@ -941,15 +1015,14 @@ function saveCombatWorkout(){
   const totalDur=combatSegs.reduce((s,x)=>s+x.duration,0);
   const totalLoad=combatSegs.reduce((s,x)=>s+x.load,0);
   const avgInt=Math.round(totalLoad/totalDur);
-  const back=(document.querySelector('#combat-back-pills .pill.on') ? document.querySelector('#combat-back-pills .pill.on').textContent : 'None');
+  const back=(document.querySelector('#combat-back-pills .pill.on')?document.querySelector('#combat-back-pills .pill.on').textContent:'None');
   const notes=document.getElementById('combat-notes').value.trim();
-  const entry={date:todayStr(),type:logType,label:LABELS[logType],duration:totalDur,effort:avgInt,load:totalLoad,backPain:backToNum(back),nerve:'None',segments:[...combatSegs],exercises:[],notes};
-  state.workouts.push(entry);checkPhase();saveState();
+  const entry={id:uid(),date:todayStr(),type:logType,label:LABELS[logType],duration:totalDur,effort:avgInt,load:totalLoad,backPain:backToNum(back),nerve:'None',segments:[...combatSegs],exercises:[],notes};
+  today().workouts.push(entry);checkPhase();saveState();
   showToast(`${LABELS[logType]} logged! Load: ${totalLoad}`,true);
   setTimeout(()=>showTab('home'),700);
 }
 
-// ─── STRENGTH EXERCISES ──────────────
 function addExercise(){
   const name=document.getElementById('ex-name').value.trim();
   if(!name){showToast('Enter exercise name');return;}
@@ -961,201 +1034,253 @@ function addExercise(){
 
 function renderExList(){
   const el=document.getElementById('ex-list');if(!el)return;
-  el.innerHTML=strExercises.length?strExercises.map((e,i)=>`<div class="ex-item"><div style="display:flex;justify-content:space-between;align-items:flex-start"><div class="ex-name">${e.name}</div><button class="seg-del" onclick="delEx(${i})">×</button></div><div class="ex-meta">${e.sets?e.sets+'sets':''} ${e.reps?e.reps+'reps':''} ${e.weight?e.weight+'lbs':''} ${e.rpe?'RPE '+e.rpe:''}</div>${e.notes?`<div style="font-size:11px;color:var(--t3);margin-top:4px">${e.notes}</div>`:''}</div>`).join(''):'';
+  el.innerHTML=strExercises.length?strExercises.map((e,i)=>`<div class="ex-item"><div style="display:flex;justify-content:space-between;align-items:flex-start"><div class="ex-name">${e.name}</div><button class="seg-del" onclick="delEx(${i})">×</button></div><div class="ex-meta">${e.sets?e.sets+'sets ':''} ${e.reps?e.reps+'reps ':''} ${e.weight?e.weight+'lbs ':''} ${e.rpe?'RPE '+e.rpe:''}</div>${e.notes?`<div style="font-size:11px;color:var(--t3);margin-top:4px">${e.notes}</div>`:''}</div>`).join(''):'';
 }
 function delEx(i){strExercises.splice(i,1);renderExList();}
 
 function saveStrengthWorkout(){
   const dur=parseInt(document.getElementById('str-dur').value)||55;
   const rpe=parseInt(document.getElementById('str-rpe').value)||7;
-  const back=(document.querySelector('#str-back-pills .pill.on') ? document.querySelector('#str-back-pills .pill.on').textContent : 'None');
+  const back=(document.querySelector('#str-back-pills .pill.on')?document.querySelector('#str-back-pills .pill.on').textContent:'None');
   const load=dur*rpe;
-  state.workouts.push({date:todayStr(),type:'strength',label:'Strength',duration:dur,effort:rpe,load,backPain:backToNum(back),nerve:'None',segments:[],exercises:[...strExercises],notes:''});
-  checkPhase();saveState();
+  const entry={id:uid(),date:todayStr(),type:'strength',label:'Strength',duration:dur,effort:rpe,load,backPain:backToNum(back),nerve:'None',segments:[],exercises:[...strExercises],notes:''};
+  today().workouts.push(entry);checkPhase();saveState();
   showToast(`Strength logged! Load: ${load}`,true);
   setTimeout(()=>showTab('home'),700);
 }
 
-// ─── SIMPLE WORKOUTS ─────────────────
 function saveSimpleWorkout(){
   const dur=parseInt(document.getElementById('sim-dur').value)||45;
   const rpe=parseInt(document.getElementById('sim-rpe').value)||6;
-  const back=(document.querySelector('#simple-back-pills .pill.on') ? document.querySelector('#simple-back-pills .pill.on').textContent : 'None');
-  const nerve=(document.querySelector('[onclick*="nerve"].pill.on') ? document.querySelector('[onclick*="nerve"].pill.on').textContent : 'None');
+  const back=(document.querySelector('#simple-back-pills .pill.on')?document.querySelector('#simple-back-pills .pill.on').textContent:'None');
+  const nerve=(document.querySelector('[onclick*="nerve"].pill.on')?document.querySelector('[onclick*="nerve"].pill.on').textContent:'None');
   const notes=document.getElementById('simple-notes').value.trim();
   const load=dur*rpe;
-  state.workouts.push({date:todayStr(),type:logType||'other',label:LABELS[logType]||'Activity',duration:dur,effort:rpe,load,backPain:backToNum(back),nerve,segments:[],exercises:[],notes});
-  checkPhase();saveState();
+  const entry={id:uid(),date:todayStr(),type:logType||'other',label:LABELS[logType]||'Activity',duration:dur,effort:rpe,load,backPain:backToNum(back),nerve,segments:[],exercises:[],notes};
+  today().workouts.push(entry);checkPhase();saveState();
   showToast(`Logged! Load: ${load}`,true);
   setTimeout(()=>showTab('home'),700);
 }
 
-function backToNum(s){
-  return s==='None'?0:s==='Dull ache'?1:s==='Point pain'?2:s==='Nerve'?3:0;
-}
+function backToNum(s){const m={'None':0,'Dull ache':1,'Point pain':2,'Nerve':3};return m[s]||0;}
 
-// ─── PHASE GATE ───────────────────────
-function checkPhase(){
-  const r=state.workouts.slice(-14);
-  const ab=r.length?r.reduce((s,w)=>s+(w.backPain||0),0)/r.length:0;
-  const hn=r.some(w=>w.nerve==='Past knee/foot');
-  if(state.phase===1&&r.length>=12&&ab<1.5&&!hn){state.phase=2;showToast('🎉 Phase 2 unlocked!',true);}
-  else if(state.phase===2&&r.length>=14&&ab<1&&!hn){const b=state.workouts.filter(w=>w.type==='bjj').length;if(b>=6){state.phase=3;showToast('🔥 Phase 3 unlocked!',true);}}
-}
-
-// ─── PILL TOGGLE ─────────────────────
 function setPill(el,group){
-  document.querySelectorAll(`[onclick*="${group}"]`).forEach(p=>p.classList.remove('on'));
+  const parent=el.closest('[id]')||el.parentElement;
+  parent.querySelectorAll('.pill').forEach(p=>p.classList.remove('on'));
   el.classList.add('on');
 }
 
-// ═══════════════ HISTORY ══════════════
+// ═══════════════ PHASE PROGRESSION ══
+function checkPhase(){
+  // collect all workouts across all days
+  const allWorkouts=[];
+  Object.values(state.dailyLogs).forEach(day=>{
+    (day.workouts||[]).forEach(w=>allWorkouts.push(w));
+  });
+  const r=allWorkouts.slice(-14);
+  const ab=r.length?(r.reduce((s,w)=>s+(w.backPain||0),0)/r.length):0;
+  const hn=r.some(w=>w.nerve&&w.nerve!=='None');
+  if(state.phase===1&&allWorkouts.length>=12&&ab<1.5&&!hn){state.phase=2;showToast('🎉 Phase 2 unlocked!',true);}
+  else if(state.phase===2&&allWorkouts.length>=14&&ab<1&&!hn){
+    const b=allWorkouts.filter(w=>w.type==='bjj').length;
+    if(b>=6){state.phase=3;showToast('🔥 Phase 3 unlocked!',true);}
+  }
+}
+
+// ═══════════════ HISTORY ═════════════
 function renderHistory(){
-  const total=state.workouts.length;
-  const bjj=state.workouts.filter(w=>['bjj','muaythai','mma'].includes(w.type)).length;
-  const wk=state.workouts.filter(w=>(new Date()-new Date(w.date))/864e5<7).length;
-  const wkLoad=getWeekLoad(0);
-  document.getElementById('hist-sub').textContent=`${total} sessions logged`;
-  document.getElementById('hist-stats').innerHTML=`
-    <div class="scard"><div class="scard-val" style="color:var(--accent)">${total}</div><div class="scard-lbl">Total</div></div>
-    <div class="scard"><div class="scard-val" style="color:var(--blue)">${wk}</div><div class="scard-lbl">This Week</div></div>
-    <div class="scard"><div class="scard-val" style="color:var(--green)">${bjj}</div><div class="scard-lbl">Mat Sessions</div></div>`;
+  // Flatten all workouts from dailyLogs sorted by date desc
+  const allWorkouts=[];
+  Object.entries(state.dailyLogs).forEach(([d,day])=>{
+    (day.workouts||[]).forEach(w=>allWorkouts.push({...w,date:d}));
+  });
+  allWorkouts.sort((a,b)=>b.date.localeCompare(a.date));
 
-  // Weekly load chart
-  const lc=document.getElementById('load-chart');if(lc){
-    const weeks=[];for(let i=5;i>=0;i--)weeks.push(getWeekLoad(i));
-    const maxL=Math.max(...weeks,1);
-    lc.innerHTML=weeks.map((l,i)=>{
-      const h=Math.round((l/maxL)*72);
-      const isNow=i===5;
-      return `<div class="bar-wrap"><div class="bar" style="height:${Math.max(h,3)}px;background:${isNow?'var(--accent)':'var(--s4)'}"></div><div class="bar-lbl">W${6-i}</div></div>`;
-    }).join('');
+  const sub=document.getElementById('hist-sub');
+  if(sub)sub.textContent=allWorkouts.length+' sessions logged';
+
+  // Summary stats for history
+  const statsEl=document.getElementById('hist-stats');
+  if(statsEl){
+    const wkW=allWorkouts.filter(w=>(new Date()-new Date(w.date+'T12:00:00'))/864e5<7);
+    const wkLoad=wkW.reduce((s,w)=>s+(w.load||0),0);
+    const avgPain=allWorkouts.length?(allWorkouts.reduce((s,w)=>s+(w.backPain||0),0)/allWorkouts.length).toFixed(1):'—';
+    statsEl.innerHTML=[
+      {v:allWorkouts.length,l:'Sessions',c:'var(--accent)'},
+      {v:wkLoad,l:'Week Load',c:'var(--blue)'},
+      {v:avgPain,l:'Avg Pain',c:'var(--orange)'},
+    ].map(s=>`<div class="scard"><div class="scard-val" style="color:${s.c}">${s.v}</div><div class="scard-lbl">${s.l}</div></div>`).join('');
   }
-
-  // Pain/nerve chart
-  const pc=document.getElementById('pain-chart');if(pc){
-    const bars=[];
-    for(let i=13;i>=0;i--){
-      const d=new Date();d.setDate(d.getDate()-i);
-      const ds=d.toISOString().split('T')[0];
-      const w=state.workouts.filter(x=>x.date===ds).pop();
-      const bp=w?w.backPain:0;
-      const nv=w&&w.nerve&&w.nerve!=='None'?(w.nerve==='Past knee/foot'?3:w.nerve==='Down to knee'?2:1):0;
-      bars.push({bp,nv,day:DAYS[d.getDay()][0]});
+  // Pain/nerve chart — targets pain-chart
+  const painChartEl=document.getElementById('pain-chart');
+  if(painChartEl){
+    const last14=allWorkouts.slice(0,14).reverse();
+    if(last14.length){
+      painChartEl.innerHTML=`<div style="display:flex;gap:4px;align-items:flex-end;height:60px;padding-bottom:4px">${last14.map(w=>{
+        const bh=Math.round(((w.backPain||0)/4)*50)+4;
+        const nh=Math.round(((w.nerve&&w.nerve!=='None'?1:0))*20)+4;
+        const day=DAYS[new Date(w.date+'T12:00:00').getDay()].slice(0,1);
+        return `<div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:2px"><div style="width:100%;height:${bh}px;background:var(--orange);border-radius:2px"></div><div style="width:100%;height:${nh}px;background:var(--blue);border-radius:2px"></div><div style="font-size:8px;color:var(--t3)">${day}</div></div>`;
+      }).join('')}</div>`;
+    } else {
+      painChartEl.innerHTML='<div style="text-align:center;padding:16px;color:var(--t3);font-size:12px">Log sessions to see trend</div>';
     }
-    pc.innerHTML=bars.map(b=>`<div class="bar-wrap"><div class="bar" style="height:${Math.max(b.bp/3*70,3)}px;background:var(--orange)"></div><div class="bar" style="height:${Math.max(b.nv/3*70,3)}px;background:var(--blue);margin-top:2px"></div><div class="bar-lbl">${b.day}</div></div>`).join('');
+  }
+  // Load chart — targets load-chart
+  const loadChartEl=document.getElementById('load-chart');
+  if(loadChartEl){
+    const last14=allWorkouts.slice(0,14).reverse();
+    if(last14.length){
+      const maxL=Math.max(...last14.map(w=>w.load||0),1);
+      loadChartEl.innerHTML=`<div style="display:flex;gap:4px;align-items:flex-end;height:60px">${last14.map(w=>{
+        const h=Math.max(4,Math.round(((w.load||0)/maxL)*56));
+        return `<div style="flex:1;height:${h}px;background:var(--accent);border-radius:2px 2px 0 0;opacity:0.8"></div>`;
+      }).join('')}</div>`;
+    }
   }
 
-  // Session list
   const list=document.getElementById('hist-list');
-  if(!state.workouts.length){list.innerHTML='<div style="text-align:center;padding:32px;color:var(--t3)">No sessions logged yet.</div>';return;}
-  list.innerHTML=[...state.workouts].reverse().slice(0,30).map(w=>{
-    const segtags=(w.segments && w.segments.length ? w.segments.map(function(s){return '<span class="tag tag-seg">'+s.type+' '+s.duration+'m</span>';}).join('') : '');
-    const extags=(w.exercises && w.exercises.length ? w.exercises.map(function(e){return '<span class="tag tag-seg">'+e.name+(e.weight?' '+e.weight+'lbs':'')+'</span>';}).join('') : '');
-    return `<div class="hist-item">
-      <div class="hist-top">
-        <div class="hist-icon">${ICONS[w.type]||'💪'}</div>
-        <div style="flex:1">
-          <div class="hist-title">${w.label}</div>
-          <div class="hist-date">${w.date} · ${w.duration}min · RPE ${w.effort}</div>
-        </div>
-        <div style="text-align:right">
-          <div style="font-family:'Bebas Neue';font-size:18px;color:var(--accent)">${w.load||0}</div>
-          <div style="font-size:9px;color:var(--t3);text-transform:uppercase">Load</div>
-        </div>
+  if(!list)return;
+  if(!allWorkouts.length){list.innerHTML='<div style="text-align:center;padding:32px;color:var(--t3)">No sessions logged yet.</div>';return;}
+  list.innerHTML=allWorkouts.slice(0,30).map(w=>{
+    const tags=[
+      `<span class="wtag" style="background:var(--s3);color:var(--accent)">LOAD ${w.load}</span>`,
+      w.backPain>0?`<span class="wtag" style="background:rgba(255,112,67,.15);color:var(--orange)">BACK ${w.backPain}</span>`:'',
+    ].filter(Boolean).join('');
+    const exTags=(w.exercises||[]).map(e=>`<span class="wtag" style="background:var(--s3);color:var(--t2);text-transform:uppercase;font-size:9px">${e.name}${e.weight?' '+e.weight+'LBS':''}</span>`).join('');
+    const segTags=(w.segments||[]).map(s=>`<span class="wtag" style="background:var(--s3);color:var(--t2);text-transform:uppercase;font-size:9px">${s.type} ${s.duration}min</span>`).join('');
+    return `<div class="card" style="margin-bottom:10px">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">
+        <span style="font-size:28px">${ICONS[w.type]||'⚡'}</span>
+        <div style="flex:1"><div style="font-weight:600;font-size:15px;color:var(--t1)">${w.label}</div>
+        <div style="font-size:12px;color:var(--t3)">${w.date} · ${w.duration}min · RPE ${w.effort}</div></div>
+        <div style="font-family:'DM Mono',monospace;font-size:22px;color:var(--accent);font-weight:700">${w.load}<div style="font-size:9px;color:var(--t3);text-align:right">LOAD</div></div>
       </div>
-      <div class="hist-tags">
-        ${w.load?`<span class="tag tag-load">Load ${w.load}</span>`:''}
-        ${w.backPain>0?`<span class="tag tag-back">Back ${w.backPain}</span>`:''}
-        ${w.nerve&&w.nerve!=='None'?`<span class="tag tag-nerve">⚡ ${w.nerve}</span>`:''}
-        ${segtags}${extags}
-      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px">${tags}${exTags}${segTags}</div>
     </div>`;
   }).join('');
 }
 
 // ═══════════════ PROGRESS ════════════
 function renderProgress(){
-  // Load spike warning
-  const sw=document.getElementById('spike-warning');
-  const cur=getWeekLoad(0),prev=getWeekLoad(1);
-  if(sw){
-    if(prev>0&&cur>prev*1.3){sw.innerHTML=`<div class="banner banner-warn">⚠️ <strong>Training load spike:</strong> +${Math.round((cur/prev-1)*100)}% vs last week. Monitor symptoms closely.</div>`;}
-    else sw.innerHTML='';
+  const now=new Date();
+  const targetDate=new Date('2026-06-15');
+  const days=Math.max(0,Math.round((targetDate-now)/864e5));
+
+  // Spike warning on progress screen
+  const spikeEl=document.getElementById('spike-warning');
+  if(spikeEl){
+    const curLoad=getWeekLoad(0),prevLoad=getWeekLoad(1);
+    if(prevLoad>0&&curLoad>prevLoad*1.3){
+      spikeEl.innerHTML=`<div style="background:rgba(255,167,38,.12);border:1px solid var(--orange);border-radius:var(--rs);padding:12px 14px;margin-bottom:10px;font-size:13px;color:var(--orange)">⚡ Load spike: this week ${curLoad} vs last week ${prevLoad} — consider backing off</div>`;
+    } else {
+      spikeEl.innerHTML='';
+    }
   }
 
-  // This week stats
-  const wkW=state.workouts.filter(w=>(new Date()-new Date(w.date))/864e5<7);
-  const wkRehab=wkW.filter(w=>w.type==='rehab').length;
-  const wkFlare=Object.entries(state.checkins).filter(([d,c])=>{const diff=(new Date()-new Date(d))/864e5;return diff<7&&c.back===4;}).length;
-  document.getElementById('prog-week-stats').innerHTML=`
-    <div class="scard"><div class="scard-val" style="color:var(--accent)">${wkW.length}</div><div class="scard-lbl">Workouts</div></div>
-    <div class="scard"><div class="scard-val" style="color:var(--blue)">${cur}</div><div class="scard-lbl">Total Load</div></div>
-    <div class="scard"><div class="scard-val" style="color:var(--green)">${wkRehab}</div><div class="scard-lbl">Rehab</div></div>
-    <div class="scard"><div class="scard-val" style="color:${wkFlare>0?'var(--red)':'var(--green)'}">${wkFlare}</div><div class="scard-lbl">Flare Days</div></div>`;
+  // Flatten all workouts
+  const allWorkouts=[];
+  Object.entries(state.dailyLogs).forEach(([d,day])=>{
+    (day.workouts||[]).forEach(w=>allWorkouts.push({...w,date:d}));
+  });
+  allWorkouts.sort((a,b)=>a.date.localeCompare(b.date));
 
-  // Rolling averages
-  const r14=state.workouts.slice(-14);
-  const avgPain=r14.length?(r14.reduce((s,w)=>s+(w.backPain||0),0)/r14.length).toFixed(1):'—';
-  const ciVals=Object.values(state.checkins).filter(c=>c.sleep>0);
-  const avgSleep=ciVals.length?(ciVals.reduce((s,c)=>s+(c.sleep||0),0)/ciVals.length).toFixed(1):'—';
-  const wkLoads=[0,1,2,3].map(i=>getWeekLoad(i));
-  const loadTrend=wkLoads[0]>wkLoads[1]?'↑':wkLoads[0]<wkLoads[1]?'↓':'→';
-  document.getElementById('prog-rolling').innerHTML=`
-    <div class="scard"><div class="scard-val" style="color:${parseFloat(avgPain)>2?'var(--orange)':'var(--green)'}">${avgPain}</div><div class="scard-lbl">Avg Pain</div></div>
-    <div class="scard"><div class="scard-val" style="color:var(--blue)">${avgSleep}</div><div class="scard-lbl">Avg Sleep</div></div>
-    <div class="scard"><div class="scard-val" style="color:var(--accent)">${loadTrend}</div><div class="scard-lbl">Load Trend</div></div>`;
+  const wkW=allWorkouts.filter(w=>{const d=(new Date()-new Date(w.date+'T12:00:00'))/864e5;return d<7;});
+  const wkLoad=wkW.reduce((s,w)=>s+(w.load||0),0);
+  const wkPain=wkW.length?(wkW.reduce((s,w)=>s+(w.backPain||0),0)/wkW.length).toFixed(1):'—';
 
-  // Load vs pain chart
-  const lpc=document.getElementById('load-pain-chart');if(lpc){
-    const wks=[];for(let i=7;i>=0;i--){
-      const wkW2=state.workouts.filter(w=>{const d=(new Date()-new Date(w.date))/864e5;return d>=i*7&&d<(i+1)*7;});
-      const wkLoad=wkW2.reduce((s,w)=>s+(w.load||0),0);
-      const wkPain=wkW2.length?wkW2.reduce((s,w)=>s+(w.backPain||0),0)/wkW2.length:0;
-      wks.push({load:wkLoad,pain:wkPain});
+  const allCIs=[];
+  Object.entries(state.dailyLogs).forEach(([d,day])=>{
+    if(day.recovery)allCIs.push({date:d,...day.recovery});
+  });
+  const wkFlare=allCIs.filter(c=>{const diff=(new Date()-new Date(c.date+'T12:00:00'))/864e5;return diff<7&&c.back===4;}).length;
+
+  // Week stats → prog-week-stats
+  const weekStatsEl=document.getElementById('prog-week-stats');
+  if(weekStatsEl)weekStatsEl.innerHTML=[
+    {v:allWorkouts.length,l:'Total Sessions',c:'var(--accent)'},
+    {v:wkLoad,l:'Week Load',c:'var(--blue)'},
+    {v:wkPain,l:'Avg Pain',c:'var(--orange)'},
+    {v:wkFlare,l:'Flares',c:'var(--red)'},
+  ].map(s=>`<div class="scard"><div class="scard-val" style="color:${s.c}">${s.v}</div><div class="scard-lbl">${s.l}</div></div>`).join('');
+
+  // Rolling averages → prog-rolling
+  const rollingEl=document.getElementById('prog-rolling');
+  if(rollingEl){
+    const r14=allWorkouts.slice(-14);
+    const avgLoad14=r14.length?Math.round(r14.reduce((s,w)=>s+(w.load||0),0)/r14.length):0;
+    const avgPain14=r14.length?(r14.reduce((s,w)=>s+(w.backPain||0),0)/r14.length).toFixed(1):'—';
+    const sessPerWk=r14.length?((r14.length/2)).toFixed(1):'—';
+    rollingEl.innerHTML=[
+      {v:avgLoad14,l:'Avg Load/Session',c:'var(--blue)'},
+      {v:avgPain14,l:'Avg Pain (14d)',c:'var(--orange)'},
+      {v:sessPerWk,l:'Sessions/Week',c:'var(--accent)'},
+    ].map(s=>`<div class="scard"><div class="scard-val" style="color:${s.c}">${s.v}</div><div class="scard-lbl">${s.l}</div></div>`).join('');
+  }
+
+  // Load vs Pain chart → load-pain-chart
+  const loadPainEl=document.getElementById('load-pain-chart');
+  if(loadPainEl){
+    const last28=[];
+    for(let i=27;i>=0;i--){
+      const d=new Date();d.setDate(d.getDate()-i);
+      const ds=localDateStr(d);
+      const dayLog=state.dailyLogs[ds];
+      const load=dayLog?(dayLog.workouts||[]).reduce((t,w)=>t+(w.load||0),0):0;
+      const pain=dayLog&&dayLog.workouts&&dayLog.workouts.length?(dayLog.workouts.reduce((t,w)=>t+(w.backPain||0),0)/dayLog.workouts.length):0;
+      last28.push({ds,load,pain});
     }
-    wks.reverse();
-    const maxLoad=Math.max(...wks.map(w=>w.load),1);
-    lpc.innerHTML=wks.map((w,i)=>`<div class="bar-wrap"><div class="bar" style="height:${Math.max(Math.round((w.load/maxLoad)*60),3)}px;background:var(--accent);opacity:.7"></div><div class="bar" style="height:${Math.max(Math.round((w.pain/5)*60),3)}px;background:var(--orange);margin-top:2px"></div><div class="bar-lbl">W${i+1}</div></div>`).join('');
+    const maxL=Math.max(...last28.map(x=>x.load),1);
+    loadPainEl.innerHTML=`<div style="display:flex;gap:2px;align-items:flex-end;height:80px">${last28.map(x=>{
+      const h=Math.max(2,Math.round((x.load/maxL)*72));
+      const isToday=x.ds===todayStr();
+      const painColor=x.pain>2?'var(--orange)':x.pain>0?'var(--yellow)':'var(--accent)';
+      return `<div style="flex:1;height:${h}px;background:${isToday?'var(--accent)':x.load>0?painColor:'var(--s3)'};border-radius:2px 2px 0 0;opacity:0.85"></div>`;
+    }).join('')}</div><div style="display:flex;justify-content:space-between;margin-top:4px"><span style="font-size:10px;color:var(--t3)">28 days ago</span><span style="font-size:10px;color:var(--t3)">Today</span></div>`;
   }
 
   // Phase gates
-  const r14b=state.workouts.slice(-14);
-  const ab14=r14b.length?r14b.reduce((s,w)=>s+(w.backPain||0),0)/r14b.length:0;
-  const bjjCount=state.workouts.filter(w=>w.type==='bjj').length;
-  const noNerve=!r14b.some(w=>w.nerve==='Past knee/foot');
-  const GATES=[
-    {phase:1,name:'Phase 1: Consolidate & Load',gates:['No sciatica during or 24hr after training','Spin bike 30+ min pain-free','All PT exercises pain-free for 2 weeks','12+ sessions without major flare'],checks:[noNerve&&ab14<2,state.workouts.some(w=>w.type==='cardio'&&w.duration>=30),state.workouts.filter(w=>w.type==='rehab').length>=6,state.workouts.length>=12&&ab14<1.5]},
-    {phase:2,name:'Phase 2: Strength & BJJ On-Ramp',gates:['Deadlift 1.0× BW pain-free','Single leg stable and strong','BJJ drilling 2×/week 3 weeks no flare','No nerve symptoms 2+ weeks'],checks:[false,false,bjjCount>=6,noNerve]},
-    {phase:3,name:'Phase 3: Performance & Full Return',gates:['No nerve symptoms 4+ weeks','Full sessions no compensation','RDL 1.25× body weight','6+ BJJ drilling sessions'],checks:[noNerve,false,false,bjjCount>=6]},
-    {phase:4,name:'Mt. Adams Ready 🏔️',gates:['Loaded carries 40+ lbs 60+ min','Single leg strength 80%+ bilateral','60+ min Zone 2 no symptoms','Full ski day no nerve flare'],checks:[false,false,false,false]},
+  const noNerve=!allWorkouts.slice(-14).some(w=>w.nerve&&w.nerve!=='None');
+  const ab14=allWorkouts.slice(-14).length?(allWorkouts.slice(-14).reduce((s,w)=>s+(w.backPain||0),0)/allWorkouts.slice(-14).length):0;
+  const bjjCount=allWorkouts.filter(w=>w.type==='bjj').length;
+  const phases=[
+    {phase:1,name:'Phase 1: Consolidate & Load',gates:['No sciatica during or 24hr after training','Spin bike 30+ min pain-free','All PT exercises pain-free for 2 weeks','12+ sessions without major flare'],
+     checks:[noNerve&&ab14<2,allWorkouts.some(w=>w.type==='cardio'&&w.duration>=30),allWorkouts.filter(w=>w.type==='rehab').length>=6,allWorkouts.length>=12&&ab14<1.5]},
+    {phase:2,name:'Phase 2: Sport Reintroduction',gates:['BJJ drilling pain-free x4 sessions','No nerve symptoms x3 weeks','Load tolerance >250/session','6+ BJJ sessions completed'],
+     checks:[bjjCount>=4&&noNerve,noNerve,wkLoad>250,bjjCount>=6]},
+    {phase:3,name:'Phase 3: Full Return',gates:['Live rolling pain-free','MT sparring cleared','Summit attempt ready','Tournament eligible'],
+     checks:[allWorkouts.filter(w=>w.type==='bjj').length>=10,allWorkouts.filter(w=>w.type==='muaythai').length>=6,allWorkouts.length>=40,allWorkouts.length>=50]},
   ];
-  document.getElementById('phase-gates').innerHTML=GATES.map(pg=>{
+  const pgEl=document.getElementById('phase-gates');
+  if(pgEl)pgEl.innerHTML=phases.map(pg=>{
     const active=pg.phase===state.phase,done=pg.phase<state.phase,locked=pg.phase>state.phase;
-    const statusCls=active?'color:var(--accent)':done?'color:var(--green)':'color:var(--t3)';
-    const statusTxt=active?'IN PROGRESS':done?'✓ DONE':'LOCKED';
-    return `<div class="card" style="${locked?'opacity:.45':''}">
-      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
-        <div style="font-family:'Bebas Neue';font-size:19px;letter-spacing:1.5px;${statusCls}">${pg.name}</div>
-        <div style="font-size:10px;font-weight:700;text-transform:uppercase;${statusCls}">${statusTxt}</div>
+    const col=done?'var(--green)':active?'var(--accent)':'var(--t3)';
+    return `<div class="card" style="margin-bottom:10px;border-color:${active?'var(--accent)':'var(--s3)'}">
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
+        <span style="font-size:16px">${done?'✅':active?'⚡':'🔒'}</span>
+        <div style="font-weight:700;font-size:13px;color:${col}">${pg.name}</div>
       </div>
-      ${pg.gates.map((g,i)=>`<div style="display:flex;gap:10px;padding:7px 0;border-bottom:1px solid var(--s4)"><div style="width:18px;height:18px;border-radius:50%;border:2px solid ${(pg.checks[i]||done)?'var(--green)':'var(--s4)'};background:${(pg.checks[i]||done)?'var(--green)':'none'};flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:10px;margin-top:1px">${(pg.checks[i]||done)?'✓':''}</div><div style="font-size:13px;color:var(--t2);line-height:1.4">${g}</div></div>`).join('')}
+      ${pg.gates.map((g,i)=>`<div style="display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid var(--s3);font-size:12px">
+        <span style="color:${pg.checks[i]?'var(--green)':'var(--t3)'}">${pg.checks[i]?'✓':'○'}</span>
+        <span style="color:${pg.checks[i]?'var(--t1)':'var(--t3)'}">${g}</span>
+      </div>`).join('')}
     </div>`;
   }).join('');
 
-  const days=Math.max(0,Math.ceil((new Date('2026-06-15')-new Date())/864e5));
-  const pct=Math.min(100,Math.round((state.workouts.length/60)*100));
-  document.getElementById('adams-card').innerHTML=`<div class="card"><div style="font-family:'Bebas Neue';font-size:20px;letter-spacing:2px;color:var(--blue);margin-bottom:8px">🏔 MT. ADAMS — JUNE 2026</div><div style="font-size:13px;color:var(--t2);margin-bottom:10px">${days} days away · ${state.workouts.length}/60 sessions toward summit readiness</div><div class="pbar"><div class="pbar-fill" style="width:${pct}%;background:linear-gradient(90deg,var(--blue),var(--accent))"></div></div></div>`;
+  const pct=Math.min(100,Math.round((allWorkouts.length/60)*100));
+  const adamsEl=document.getElementById('adams-card');
+  if(adamsEl)adamsEl.innerHTML=`<div class="card"><div style="font-family:'Bebas Neue';font-size:20px;letter-spacing:2px;color:var(--blue);margin-bottom:8px">🏔 MT. ADAMS — JUNE 2026</div><div style="font-size:13px;color:var(--t2);margin-bottom:10px">${days} days away · ${allWorkouts.length}/60 sessions toward summit readiness</div><div class="pbar"><div class="pbar-fill" style="width:${pct}%;background:linear-gradient(90deg,var(--blue),var(--accent))"></div></div></div>`;
 }
 
-// ═══════════════ NUTRITION ════════════
-const MACRO_TYPES={strength:2800,bjj:2800,muaythai:2800,mma:2800,cardio:2500,rehab:2200,default:2200};
+// ═══════════════ NUTRITION ═══════════
 function getMacroTargets(){
   const dow=new Date().getDay();
-  const t=(SCHED[state.phase]||SCHED[1])[dow].type;
-  const c=MACRO_TYPES[t]||MACRO_TYPES.default;
+  const plan=SCHED[state.phase][dow];
+  const t=plan.type;
+  const c=(t==='strength'||t==='bjj'||t==='muaythai'||t==='mma')?2800:(t==='cardio')?2500:2200;
   return{cals:c,protein:c===2800?190:c===2500?180:175,carbs:c===2800?310:c===2500?260:200,fat:c===2800?80:75};
 }
+
 const FOODS=[
   {n:'Salmon / fatty fish',s:3,t:'anti'},{n:'Leafy greens',s:2,t:'anti'},{n:'Berries',s:2,t:'anti'},
   {n:'Turmeric',s:2,t:'anti'},{n:'Olive oil',s:2,t:'anti'},{n:'Avocado',s:2,t:'anti'},
@@ -1164,12 +1289,12 @@ const FOODS=[
   {n:'Sugar / sweets',s:-2,t:'pro'},{n:'Processed food',s:-2,t:'pro'},
   {n:'Fried food',s:-2,t:'pro'},{n:'Fast food',s:-3,t:'pro'},
 ];
-function calcInflam(foods){if(!foods || !foods.length)return 0;const r=foods.reduce((s,f)=>{const a=FOODS.find(x=>x.n===f);return s+(a?a.s:0);},0);return Math.max(0,Math.min(10,5+r));}
+function calcInflam(foods){if(!foods||!foods.length)return 0;const r=foods.reduce((s,f)=>{const a=FOODS.find(x=>x.n===f);return s+(a?a.s:0);},0);return Math.max(0,Math.min(10,5+r));}
 
 function renderNutrition(){
   const now=new Date();
   const fs=document.getElementById('fuel-sub');if(fs)fs.textContent=DAYS[now.getDay()]+' — '+MONTHS[now.getMonth()]+' '+now.getDate();
-  const nut=todayNut();const t=getMacroTargets();
+  const nut=today();const t=getMacroTargets();
   const tc=nut.meals.reduce((s,m)=>s+(m.cals||0),0);
   const tp=nut.meals.reduce((s,m)=>s+(m.protein||0),0);
   const tcarb=nut.meals.reduce((s,m)=>s+(m.carbs||0),0);
@@ -1179,29 +1304,45 @@ function renderNutrition(){
     const pct=Math.min(100,Math.round(((m.v||0)/m.t)*100));
     return `<div class="mc"><div class="mc-val" style="color:${m.c}">${m.v||0}</div><div class="mc-tgt">/${m.t}${m.u||''}</div><div class="mc-lbl" style="color:${m.c}">${m.l}</div><div class="pbar"><div class="pbar-fill" style="width:${pct}%;background:${m.c}"></div></div></div>`;
   }).join('');
-  const is=calcInflam(nut.foods);
-  const iv=document.getElementById('inflam-val');if(iv){iv.textContent=nut.foods.length?is+'/10':'—';iv.style.color=is>=7?'var(--green)':is>=4?'var(--yellow)':'var(--red)';}
-  const fc=document.getElementById('food-chips');if(fc)fc.innerHTML=FOODS.map(f=>{const sel=nut.foods.includes(f.n);return`<div class="fc ${sel?(f.t==='anti'?'anti':'pro'):''}" onclick="toggleFood('${f.n.replace(/'/g,"\'")}'">${f.n}</div>`;}).join('');
+  const is=calcInflam(nut.foods||[]);
+  const iv=document.getElementById('inflam-val');if(iv){iv.textContent=(nut.foods||[]).length?is+'/10':'—';iv.style.color=is>=7?'var(--green)':is>=4?'var(--yellow)':'var(--red)';}
+  const fc=document.getElementById('food-chips');if(fc)fc.innerHTML=FOODS.map(f=>{const sel=(nut.foods||[]).includes(f.n);return`<div class="fc ${sel?(f.t==='anti'?'anti':'pro'):''} onclick="toggleFood('${f.n.replace(/'/g,"\\'")}')">${f.n}</div>`;}).join('');
   const uv=document.getElementById('unit-val');if(uv)uv.textContent=nut.units||0;
   updateAlcohol(nut.units||0);renderMeals();
 }
 
 function renderMeals(){
-  const nut=todayNut();
+  const nut=today();
   const groups=['Breakfast','Lunch','Dinner','Snack'];
   let html='';
   groups.forEach(g=>{
-    const items=nut.meals.filter(m=>m.mealTime===g);
+    const items=(nut.meals||[]).filter(m=>m.mealTime===g);
     if(items.length){
       const kcal=items.reduce((s,m)=>s+(m.cals||0),0);
-      html+=`<div class="card" style="margin-bottom:10px"><div style="display:flex;justify-content:space-between;margin-bottom:8px"><span style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:var(--accent)">${g}</span><span style="font-size:12px;color:var(--t2);font-family:'DM Mono',monospace">${kcal} kcal</span></div>${items.map(m=>`<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid var(--s3);font-size:13px"><span style="color:var(--t2)">${m.desc}</span><span style="color:var(--t3);font-size:11px;font-family:'DM Mono',monospace">P${m.protein||0} C${m.carbs||0} F${m.fat||0}</span></div>`).join('')}</div>`;
+      html+=`<div class="card" style="margin-bottom:10px">
+        <div style="display:flex;justify-content:space-between;margin-bottom:8px">
+          <span style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:1px;color:var(--accent)">${g}</span>
+          <span style="font-size:12px;color:var(--t2);font-family:'DM Mono',monospace">${kcal} kcal</span>
+        </div>
+        ${items.map(m=>`
+          <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--s3)">
+            <div>
+              <div style="font-size:13px;color:var(--t2)">${m.desc}</div>
+              <div style="font-size:11px;color:var(--t3);font-family:'DM Mono',monospace">P${m.protein||0} C${m.carbs||0} F${m.fat||0}</div>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center">
+              <button onclick="editMeal('${m.id}')" style="background:none;border:none;color:var(--t3);font-size:14px;cursor:pointer;padding:4px">✏️</button>
+              <button onclick="deleteMeal('${m.id}')" style="background:none;border:none;color:var(--red);font-size:14px;cursor:pointer;padding:4px">×</button>
+            </div>
+          </div>`).join('')}
+      </div>`;
     }
   });
   const ml=document.getElementById('meal-log');if(ml)ml.innerHTML=html;
 }
 
-function toggleFood(name){const nut=todayNut();const i=nut.foods.indexOf(name);if(i>=0)nut.foods.splice(i,1);else nut.foods.push(name);saveState();renderNutrition();}
-function adjUnits(d){const nut=todayNut();nut.units=Math.max(0,Math.min(20,(nut.units||0)+d));saveState();const uv=document.getElementById('unit-val');if(uv)uv.textContent=nut.units;updateAlcohol(nut.units);}
+function toggleFood(name){const nut=today();if(!nut.foods)nut.foods=[];const i=nut.foods.indexOf(name);if(i>=0)nut.foods.splice(i,1);else nut.foods.push(name);saveState();renderNutrition();}
+function adjUnits(d){const nut=today();nut.units=Math.max(0,Math.min(20,(nut.units||0)+d));saveState();const uv=document.getElementById('unit-val');if(uv)uv.textContent=nut.units;updateAlcohol(nut.units);}
 function updateAlcohol(u){
   const de=document.getElementById('unit-drinks');if(de)de.textContent=u===0?'None today':'≈'+(u*10/14).toFixed(1)+' standard drinks';
   const el=document.getElementById('alcohol-impact');if(!el)return;
@@ -1210,193 +1351,180 @@ function updateAlcohol(u){
   else if(u<=4){el.className='impact impact-y';el.textContent='⚠️ Notable impact — cortisol elevated, protein synthesis impaired.';}
   else{el.className='impact impact-r';el.textContent='🚨 High intake. Significant inflammation and healing delay. Plan for reduced output 24-48hr.';}
 }
-function openMealModal(){document.getElementById('meal-overlay').classList.add('open');['meal-desc','meal-cals','meal-protein','meal-carbs','meal-fat'].forEach(id=>{const el=document.getElementById(id);if(el)el.value='';});}
-function closeMealModal(){document.getElementById('meal-overlay').classList.remove('open');}
+
+// ── Meal modal with edit support ──────────────────────
+let editingMealId = null;
+function openMealModal(){
+  editingMealId=null;
+  document.getElementById('meal-overlay').classList.add('open');
+  ['meal-desc','meal-cals','meal-protein','meal-carbs','meal-fat'].forEach(id=>{const el=document.getElementById(id);if(el)el.value='';});
+  const hdr=document.getElementById('meal-modal-hdr');if(hdr)hdr.textContent='Log Meal';
+}
+function closeMealModal(){document.getElementById('meal-overlay').classList.remove('open');editingMealId=null;}
+
+function editMeal(id){
+  const nut=today();
+  const meal=(nut.meals||[]).find(m=>m.id===id);
+  if(!meal)return;
+  editingMealId=id;
+  document.getElementById('meal-overlay').classList.add('open');
+  const hdr=document.getElementById('meal-modal-hdr');if(hdr)hdr.textContent='Edit Meal';
+  const descEl=document.getElementById('meal-desc');if(descEl)descEl.value=meal.desc||'';
+  const calsEl=document.getElementById('meal-cals');if(calsEl)calsEl.value=meal.cals||'';
+  const proEl=document.getElementById('meal-protein');if(proEl)proEl.value=meal.protein||'';
+  const carbEl=document.getElementById('meal-carbs');if(carbEl)carbEl.value=meal.carbs||'';
+  const fatEl=document.getElementById('meal-fat');if(fatEl)fatEl.value=meal.fat||'';
+  // Set mealTime pill
+  const pills=document.querySelectorAll('[onclick*="mtime"]');
+  pills.forEach(p=>{p.classList.toggle('on',p.textContent===meal.mealTime);});
+}
+
+function deleteMeal(id){
+  const nut=today();
+  nut.meals=(nut.meals||[]).filter(m=>m.id!==id);
+  saveState();renderNutrition();showToast('Meal removed',true);
+}
+
 function saveMeal(){
-  const desc=(document.getElementById('meal-desc')||{}).value ? document.getElementById('meal-desc').value.trim() : '';
+  const desc=(document.getElementById('meal-desc')||{}).value?document.getElementById('meal-desc').value.trim():'';
   if(!desc){showToast('Add a description');return;}
-  const mealTime=(document.querySelector('[onclick*="mtime"].pill.on') ? document.querySelector('[onclick*="mtime"].pill.on').textContent : 'Snack');
-  var calEl=document.getElementById('meal-cals');
-  var proEl=document.getElementById('meal-protein');
-  var carbEl=document.getElementById('meal-carbs');
-  var fatEl=document.getElementById('meal-fat');
-  todayNut().meals.push({mealTime:mealTime,desc:desc,cals:calEl?parseInt(calEl.value)||0:0,protein:proEl?parseInt(proEl.value)||0:0,carbs:carbEl?parseInt(carbEl.value)||0:0,fat:fatEl?parseInt(fatEl.value)||0:0});
-  saveState();closeMealModal();renderNutrition();showToast('Meal logged! 🥗',true);
+  const mealTime=(document.querySelector('[onclick*="mtime"].pill.on')?document.querySelector('[onclick*="mtime"].pill.on').textContent:'Snack');
+  const cals=parseInt((document.getElementById('meal-cals')||{}).value)||0;
+  const protein=parseInt((document.getElementById('meal-protein')||{}).value)||0;
+  const carbs=parseInt((document.getElementById('meal-carbs')||{}).value)||0;
+  const fat=parseInt((document.getElementById('meal-fat')||{}).value)||0;
+  const nut=today();
+  if(!nut.meals)nut.meals=[];
+  if(editingMealId){
+    // Update existing
+    const idx=nut.meals.findIndex(m=>m.id===editingMealId);
+    if(idx>=0)nut.meals[idx]={...nut.meals[idx],desc,mealTime,cals,protein,carbs,fat};
+    showToast('Meal updated ✓',true);
+  } else {
+    nut.meals.push({id:uid(),mealTime,desc,cals,protein,carbs,fat});
+    showToast('Meal logged! 🥗',true);
+  }
+  saveState();closeMealModal();renderNutrition();
 }
 
 // ═══════════════ AI COACH ════════════
 async function getAIMsg(ctx,extra=''){
-  const r7=state.workouts.filter(w=>(new Date()-new Date(w.date))/864e5<7);
+  const allWorkouts=[];
+  Object.entries(state.dailyLogs).forEach(([d,day])=>{
+    (day.workouts||[]).forEach(w=>allWorkouts.push({...w,date:d}));
+  });
+  const r7=allWorkouts.filter(w=>(new Date()-new Date(w.date+'T12:00:00'))/864e5<7);
   const ab=r7.length?(r7.reduce((s,w)=>s+(w.backPain||0),0)/r7.length).toFixed(1):'N/A';
   const wkLoad=getWeekLoad(0),prevLoad=getWeekLoad(1);
   const ci=todayCI();
-  const nut=todayNut();
-  const score=calcReadiness();
-  const sys=`You are a concise sports physio + performance nutrition coach for an L4-L5 disc bulge/sciatica recovery athlete (blue belt BJJ, targeting Mt. Adams ski descent June 2026). Phase: ${state.phase}/3. Today: readiness ${score??'unchecked'}/100, back: ${['great','good','ok','sore','flare'][ci.back??2]||'unknown'}, sleep: ${ci.sleep||'?'}/5, energy: ${ci.energy||'?'}/5. Training: avg back pain ${ab}/5, weekly load ${wkLoad} (prev ${prevLoad}). Nutrition: ${nut.meals.reduce((s,m)=>s+(m.cals||0),0)} kcal, ${nut.meals.reduce((s,m)=>s+(m.protein||0),0)}g protein, alcohol: ${nut.units||0} units today. Max 2 sentences. Direct, specific, never generic.`;
-  const prompt=ctx==='home'?'Give one specific insight combining readiness, training load, and nutrition data. If alcohol was logged, address recovery honestly.':
-    `For ${extra||'this workout'}, give one L4-L5 protection cue and one nutrition tip for this session type.`;
+  const score=calcReadiness(ci);
+  const nut=today();
+  const sys=`You are a concise sports physio + performance nutrition coach for an L4-L5 disc bulge/sciatica recovery athlete (blue belt BJJ, targeting Mt. Adams ski descent June 2026). Phase: ${state.phase}/3. Today: readiness ${score??'unchecked'}/100, back: ${['great','good','ok','sore','flare'][ci.back??2]||'unknown'}, sleep: ${ci.sleep||'?'}/5, energy: ${ci.energy||'?'}/5. Training: avg back pain ${ab}/5, weekly load ${wkLoad} (prev ${prevLoad}). Nutrition: ${(nut.meals||[]).reduce((s,m)=>s+(m.cals||0),0)} kcal, ${(nut.meals||[]).reduce((s,m)=>s+(m.protein||0),0)}g protein, alcohol: ${nut.units||0} units today. Max 2 sentences. Direct, specific, never generic.`;
   try{
-    const r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:'claude-sonnet-4-20250514',max_tokens:1000,system:sys,messages:[{role:'user',content:prompt}]})});
-    const d=await r.json();return (d.content && d.content[0] ? d.content[0].text : 'Train smart, eat to recover.');
-  }catch(e){return 'Log consistently — patterns reveal what to adjust.';}
+    const res=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:'claude-sonnet-4-20250514',max_tokens:1000,system:sys,messages:[{role:'user',content:ctx==='coach'?'Give me my daily coaching note.':`I am about to do ${extra}. Any advice?`}]})});
+    const data=await res.json();
+    return data.content&&data.content[0]?data.content[0].text:'Ready to train.';
+  }catch(e){return 'Stay consistent. Recovery is training.';}
+}
+
+async function getCoachMsg(){
+  const el=document.getElementById('coach-msg');
+  if(el)el.innerHTML='<div class="dots"><div class="dot"></div><div class="dot"></div><div class="dot"></div></div>';
+  const msg=await getAIMsg('coach');
+  if(el)el.textContent=msg;
 }
 
 // ═══════════════ TOAST ═══════════════
-function showToast(msg,ok=false){
-  const t=document.getElementById('toast');
-  t.textContent=msg;t.className='toast on'+(ok?' ok':'');
-  setTimeout(()=>t.className='toast',2200);
+function showToast(msg,good=false){
+  let t=document.getElementById('toast');
+  if(!t){t=document.createElement('div');t.id='toast';t.style.cssText='position:fixed;bottom:90px;left:50%;transform:translateX(-50%);background:var(--s3);color:var(--t1);padding:10px 20px;border-radius:20px;font-size:13px;z-index:9999;transition:opacity .3s';document.body.appendChild(t);}
+  t.textContent=msg;t.style.background=good?'var(--green)':'var(--s3)';t.style.opacity='1';
+  clearTimeout(t._timer);t._timer=setTimeout(()=>t.style.opacity='0',2500);
 }
-
-// ═══════════════ INIT ════════════════
-async function init(){
-  try{
-    await loadState();
-  }catch(e){console.log('loadState err:',e);}
-  try{
-    const ci=todayCI();
-    if(ci.back!==null){
-      document.querySelectorAll('#back-chips .chip').forEach(function(c){c.classList.toggle('on',parseInt(c.dataset.back)===ci.back);});
-    }
-  }catch(e){console.log('checkin restore err:',e);}
-  try{
-    var mo=document.getElementById('meal-overlay');
-    if(mo)mo.addEventListener('click',function(e){if(e.target===this)closeMealModal();});
-  }catch(e){}
-  try{
-    renderHome();
-  }catch(e){
-    console.log('renderHome err:',e);
-    var eb=document.getElementById('home-date');
-    if(eb)eb.textContent='Error: '+e.message;
-  }
-}
-init().catch(function(e){
-  console.log('init crash:',e);
-  var d=document.createElement('div');
-  d.style='position:fixed;top:0;left:0;right:0;background:#ff4757;color:#fff;padding:12px;font-size:13px;z-index:9999;';
-  d.textContent='Init error: '+e.message;
-  document.body.appendChild(d);
-});
 
 // ═══════════════ WEIGHT ══════════════
-var wtInputVal = 180;
-
-function adjWeight(delta) {
-  wtInputVal = Math.round((wtInputVal + delta) * 10) / 10;
-  if (wtInputVal < 80) wtInputVal = 80;
-  if (wtInputVal > 400) wtInputVal = 400;
-  var el = document.getElementById('wt-input-val');
-  if (el) el.textContent = wtInputVal;
+var wtInputVal=180;
+function adjWeight(delta){
+  wtInputVal=Math.round((wtInputVal+delta)*10)/10;
+  if(wtInputVal<80)wtInputVal=80;
+  if(wtInputVal>400)wtInputVal=400;
+  const el=document.getElementById('wt-input-val');if(el)el.textContent=wtInputVal;
 }
-
-function logWeight() {
-  var today = todayStr();
-  // Remove existing entry for today if any
-  state.weights = state.weights.filter(function(w) { return w.date !== today; });
-  state.weights.push({ date: today, lbs: wtInputVal });
-  state.weights.sort(function(a, b) { return a.date < b.date ? -1 : 1; });
-  saveState();
-  showToast('Weight logged: ' + wtInputVal + ' lbs', true);
-  renderWeight();
+function logWeight(){
+  const today2=todayStr();
+  state.weights=state.weights.filter(function(w){return w.date!==today2;});
+  state.weights.push({date:today2,lbs:wtInputVal});
+  state.weights.sort(function(a,b){return a.date<b.date?-1:1;});
+  saveState();showToast('Weight logged: '+wtInputVal+' lbs',true);renderWeight();
 }
-
-function renderWeight() {
-  var weights = state.weights || [];
-
-  // Update sub
-  var sub = document.getElementById('weight-sub');
-  if (sub) sub.textContent = weights.length ? weights.length + ' entries logged' : 'No entries yet';
-
-  // Set input to last logged or keep current
-  if (weights.length) {
-    var last = weights[weights.length - 1];
-    wtInputVal = last.lbs;
-    var el = document.getElementById('wt-input-val');
-    if (el) el.textContent = wtInputVal;
-  }
-
-  // Stats
-  var statsEl = document.getElementById('wt-stats');
-  if (statsEl) {
-    if (weights.length === 0) {
-      statsEl.innerHTML = '';
-    } else {
-      var latest = weights[weights.length - 1].lbs;
-      var earliest = weights[0].lbs;
-      var change = Math.round((latest - earliest) * 10) / 10;
-      var changeStr = (change > 0 ? '+' : '') + change + ' lbs';
-      var changeColor = change < 0 ? 'var(--green)' : change > 0 ? 'var(--orange)' : 'var(--t2)';
-      // 7-day avg
-      var cutoff = new Date(); cutoff.setDate(cutoff.getDate() - 7);
-      var cutoffStr = cutoff.toISOString().split('T')[0];
-      var recent7 = weights.filter(function(w) { return w.date >= cutoffStr; });
-      var avg7 = recent7.length ? Math.round(recent7.reduce(function(s,w){return s+w.lbs;},0)/recent7.length*10)/10 : latest;
-      statsEl.innerHTML =
-        '<div class="scard"><div class="scard-val" style="color:var(--accent)">' + latest + '</div><div class="scard-lbl">Current (lbs)</div></div>' +
-        '<div class="scard"><div class="scard-val" style="color:var(--blue)">' + avg7 + '</div><div class="scard-lbl">7-Day Avg</div></div>' +
-        '<div class="scard"><div class="scard-val" style="color:' + changeColor + '">' + changeStr + '</div><div class="scard-lbl">Total Change</div></div>';
+function renderWeight(){
+  const weights=state.weights||[];
+  const sub=document.getElementById('weight-sub');if(sub)sub.textContent=weights.length?weights.length+' entries logged':'No entries yet';
+  if(weights.length){const last=weights[weights.length-1];wtInputVal=last.lbs;const el=document.getElementById('wt-input-val');if(el)el.textContent=wtInputVal;}
+  const statsEl=document.getElementById('wt-stats');
+  if(statsEl){
+    if(!weights.length){statsEl.innerHTML='';}
+    else{
+      const latest=weights[weights.length-1].lbs;
+      const earliest=weights[0].lbs;
+      const change=Math.round((latest-earliest)*10)/10;
+      const changeStr=(change>0?'+':'')+change+' lbs';
+      const changeColor=change<0?'var(--green)':change>0?'var(--orange)':'var(--t2)';
+      const cutoff=new Date();cutoff.setDate(cutoff.getDate()-7);
+      const cutoffStr=localDateStr(cutoff);
+      const recent7=weights.filter(function(w){return w.date>=cutoffStr;});
+      const avg7=recent7.length?Math.round(recent7.reduce(function(s,w){return s+w.lbs;},0)/recent7.length*10)/10:latest;
+      statsEl.innerHTML='<div class="scard"><div class="scard-val" style="color:var(--accent)">'+latest+'</div><div class="scard-lbl">Current (lbs)</div></div>'+'<div class="scard"><div class="scard-val" style="color:var(--blue)">'+avg7+'</div><div class="scard-lbl">7-Day Avg</div></div>'+'<div class="scard"><div class="scard-val" style="color:'+changeColor+'">'+changeStr+'</div><div class="scard-lbl">Total Change</div></div>';
     }
   }
-
-  // Chart — last 30 days
-  var chartEl = document.getElementById('wt-chart');
-  if (chartEl) {
-    var cutoff30 = new Date(); cutoff30.setDate(cutoff30.getDate() - 29);
-    var cutoff30Str = cutoff30.toISOString().split('T')[0];
-    var recent30 = weights.filter(function(w) { return w.date >= cutoff30Str; });
-    if (recent30.length < 2) {
-      chartEl.innerHTML = '<div style="width:100%;text-align:center;color:var(--t3);font-size:12px;padding:30px 0;">Log a few entries to see your trend</div>';
-    } else {
-      var vals = recent30.map(function(w){return w.lbs;});
-      var minV = Math.min.apply(null, vals);
-      var maxV = Math.max.apply(null, vals);
-      var range = maxV - minV || 1;
-      chartEl.innerHTML = recent30.map(function(w, i) {
-        var h = Math.max(4, Math.round(((w.lbs - minV) / range) * 88) + 4);
-        var isLatest = i === recent30.length - 1;
-        return '<div class="bar-wrap" style="flex:1"><div class="bar" style="height:' + h + 'px;background:' + (isLatest ? 'var(--accent)' : 'var(--s4)') + ';border-radius:3px 3px 0 0;min-height:4px;"></div></div>';
+  const chartEl=document.getElementById('wt-chart');
+  if(chartEl){
+    const cutoff30=new Date();cutoff30.setDate(cutoff30.getDate()-29);
+    const cutoff30Str=localDateStr(cutoff30);
+    const recent30=weights.filter(function(w){return w.date>=cutoff30Str;});
+    if(recent30.length<2){chartEl.innerHTML='<div style="width:100%;text-align:center;color:var(--t3);font-size:12px;padding:30px 0">Log a few entries to see your trend</div>';}
+    else{
+      const vals=recent30.map(function(w){return w.lbs;});
+      const minV=Math.min.apply(null,vals);const maxV=Math.max.apply(null,vals);const range=maxV-minV||1;
+      chartEl.innerHTML=recent30.map(function(w,i){
+        const h=Math.max(4,Math.round(((w.lbs-minV)/range)*88)+4);
+        const isLatest=i===recent30.length-1;
+        return '<div class="bar-wrap" style="flex:1"><div class="bar" style="height:'+h+'px;background:'+(isLatest?'var(--accent)':'var(--s4)')+';border-radius:3px 3px 0 0;min-height:4px;"></div></div>';
       }).join('');
     }
   }
-
-  // History list
-  var listEl = document.getElementById('wt-list');
-  if (listEl) {
-    if (!weights.length) {
-      listEl.innerHTML = '<div style="text-align:center;padding:24px;color:var(--t3);font-size:13px;">No weight entries yet.<br>Log your first one above.</div>';
-    } else {
-      var sorted = weights.slice().reverse().slice(0, 30);
-      listEl.innerHTML = sorted.map(function(w, i) {
-        var prev = i < sorted.length - 1 ? sorted[i+1].lbs : null;
-        var diff = prev !== null ? Math.round((w.lbs - prev) * 10) / 10 : null;
-        var diffStr = diff !== null ? (diff > 0 ? '<span style="color:var(--orange);font-size:11px;margin-left:8px;">+' + diff + '</span>' : diff < 0 ? '<span style="color:var(--green);font-size:11px;margin-left:8px;">' + diff + '</span>' : '') : '';
-        return '<div style="display:flex;align-items:center;justify-content:space-between;padding:11px 14px;background:var(--s2);border:1px solid var(--s3);border-radius:var(--rs);margin-bottom:8px;">' +
-          '<span style="font-size:13px;color:var(--t2);">' + w.date + '</span>' +
-          '<span style="font-family:DM Mono,monospace;font-size:15px;font-weight:500;color:var(--t1);">' + w.lbs + ' lbs' + diffStr + '</span>' +
-          '</div>';
+  const listEl=document.getElementById('wt-list');
+  if(listEl){
+    if(!weights.length){listEl.innerHTML='<div style="text-align:center;padding:24px;color:var(--t3);font-size:13px">No weight entries yet.<br>Log your first one above.</div>';}
+    else{
+      const sorted=weights.slice().reverse().slice(0,30);
+      listEl.innerHTML=sorted.map(function(w,i){
+        const prev=i<sorted.length-1?sorted[i+1].lbs:null;
+        const diff=prev!==null?Math.round((w.lbs-prev)*10)/10:null;
+        const diffStr=diff!==null?(diff>0?'<span style="color:var(--orange);font-size:11px;margin-left:8px;">+'+diff+'</span>':diff<0?'<span style="color:var(--green);font-size:11px;margin-left:8px;">'+diff+'</span>':''):'';
+        return '<div style="display:flex;align-items:center;justify-content:space-between;padding:11px 14px;background:var(--s2);border:1px solid var(--s3);border-radius:var(--rs);margin-bottom:8px;">'+'<span style="font-size:13px;color:var(--t2);">'+w.date+'</span>'+'<span style="font-family:DM Mono,monospace;font-size:15px;font-weight:500;color:var(--t1);">'+w.lbs+' lbs'+diffStr+'</span>'+'</div>';
       }).join('');
     }
   }
-
-  // Build nav for weight tab
-  var navEl = document.getElementById('wt-nav');
-  if (navEl) {
-    navEl.innerHTML = [
-      ['home','Home','M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z'],
-      ['nutrition','Fuel','M18.06 22.99h1.66c.84 0 1.53-.64 1.63-1.46L23 5.05h-5V1h-1.97v4.05h-4.97l.3 2.34c1.71.47 3.31 1.32 4.27 2.26 1.44 1.42 2.43 2.89 2.43 5.29v8.05zM1 21.99V21h15.03v.99c0 .55-.45 1-1.01 1H2.01c-.56 0-1.01-.45-1.01-1zm15.03-7c0-4.5-6.72-5-8.99-5-2.27 0-9.01.5-9.01 5h18zM1 17h15.03v2H1z'],
-      ['log','Log','M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-2 10h-4v4h-2v-4H7v-2h4V7h2v4h4v2z'],
-      ['history','History','M13 3c-4.97 0-9 4.03-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42C8.27 19.99 10.51 21 13 21c4.97 0 9-4.03 9-9s-4.03-9-9-9zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z'],
-      ['progress','Progress','M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zM9 17H7v-7h2v7zm4 0h-2V7h2v10zm4 0h-2v-4h2v4z'],
-      ['weight','Weight','M12 3c-1.1 0-2 .9-2 2 0 .74.4 1.38 1 1.73V8H8c-1.66 0-3 1.34-3 3v8c0 1.66 1.34 3 3 3h8c1.66 0 3-1.34 3-3v-8c0-1.66-1.34-3-3-3h-3V6.73c.6-.35 1-.99 1-1.73 0-1.1-.9-2-2-2zm0 8c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3z'],
-    ].map(function(t) {
-      var active = t[0] === 'weight';
-      return '<button class="nb' + (active ? ' on' : '') + '" onclick="showTab(\'' + t[0] + '\')">' +
-        '<svg viewBox="0 0 24 24" fill="currentColor"><path d="' + t[2] + '"/></svg>' +
-        '<span>' + t[1] + '</span></button>';
+  const navEl=document.getElementById('wt-nav');
+  if(navEl){
+    navEl.innerHTML=[['home','Home','M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z'],['nutrition','Fuel','M18.06 22.99h1.66c.84 0 1.53-.64 1.63-1.46L23 5.05h-5V1h-1.97v4.05h-4.97l.3 2.34c1.71.47 3.31 1.32 4.27 2.26 1.44 1.42 2.43 2.89 2.43 5.29v8.05zM1 21.99V21h15.03v.99c0 .55-.45 1-1.01 1H2.01c-.56 0-1.01-.45-1.01-1zm15.03-7c0-4.5-6.72-5-8.99-5-2.27 0-9.01.5-9.01 5h18zM1 17h15.03v2H1z'],['log','Log','M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-2 10h-4v4h-2v-4H7v-2h4V7h2v4h4v2z'],['history','History','M13 3c-4.97 0-9 4.03-9 9H1l3.89 3.89.07.14L9 12H6c0-3.87 3.13-7 7-7s7 3.13 7 7-3.13 7-7 7c-1.93 0-3.68-.79-4.94-2.06l-1.42 1.42C8.27 19.99 10.51 21 13 21c4.97 0 9-4.03 9-9s-4.03-9-9-9zm-1 5v5l4.28 2.54.72-1.21-3.5-2.08V8H12z'],['progress','Progress','M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zM9 17H7v-7h2v7zm4 0h-2V7h2v10zm4 0h-2v-4h2v4z'],['weight','Weight','M12 3c-1.1 0-2 .9-2 2 0 .74.4 1.38 1 1.73V8H8c-1.66 0-3 1.34-3 3v8c0 1.66 1.34 3 3 3h8c1.66 0 3-1.34 3-3v-8c0-1.66-1.34-3-3-3h-3V6.73c.6-.35 1-.99 1-1.73 0-1.1-.9-2-2-2zm0 8c1.66 0 3 1.34 3 3s-1.34 3-3 3-3-1.34-3-3 1.34-3 3-3z']].map(function(t){
+      const active=t[0]==='weight';
+      return '<button class="nb'+(active?' on':'')+'" onclick="showTab(\''+t[0]+'\')">'+'<svg viewBox="0 0 24 24" fill="currentColor"><path d="'+t[2]+'"/></svg>'+'<span>'+t[1]+'</span></button>';
     }).join('');
   }
 }
+
+// ═══════════════ INIT ════════════════
+window.addEventListener('DOMContentLoaded', async function(){
+  try{
+    await loadState();
+  }catch(e){console.log('loadState err:',e);}
+  showTab('home');
+  // Add meal modal header id if missing
+  const mh=document.querySelector('#meal-overlay .card-title');
+  if(mh&&!mh.id)mh.id='meal-modal-hdr';
+});
 
 </script>
 
